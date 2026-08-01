@@ -18,7 +18,7 @@
 - **Deploy-Ziel:** `%APPDATA%\ATAS\Indicators\` — beide DLLs (`StopHunt.dll`, `StopHunt.Core.dll`).
 - **Kein `static` State** irgendwo im Projekt. ATAS instanziiert Indikatoren pro Chart mehrfach.
 - **Sprache:** Code, Bezeichner, Kommentare und Commit-Messages englisch. Auch die Beschriftungen im ATAS-Einstellungsdialog sind englisch. Settings-Gruppen: `Modules`, `Pools`, `Sessions`, `Sweep`, `Score`, `Display`.
-- **Keine festverdrahteten Zahlen in der Logik.** Jeder Parameter aus der Spec lebt in `StopHuntSettings` und ist im ATAS-Dialog änderbar. Eine Zahl, die nur im Quelltext steht, ist ein Fehler.
+- **Keine festverdrahteten Zahlen in der Logik.** Jeder Parameter aus der Spec lebt in `StopHuntSettings` und ist im ATAS-Dialog änderbar. Eine Zahl, die nur im Quelltext steht, ist ein Fehler. *Abgrenzung:* Das gilt für Tuning-Parameter — alles, was der Nutzer beim Kalibrieren drehen können muss. Reine Darstellungs-Konstanten (Deckkraft-Bereiche, Marker-Pixelmaße) bleiben benannte `const`-Werte im Renderer; sie in den Dialog zu heben, würde ihn zumüllen, und der Nutzer hat die Darstellung ausdrücklich schlank gewollt.
 - **Zielinstrument NQ**, Tick 0,25. Alle Tick-Defaults sind darauf kalibriert.
 - **ATAS sperrt geladene DLLs.** Vor jedem Build, der nach `%APPDATA%` deployt, muss ATAS geschlossen sein.
 - **TDD:** Test zuerst, laufen lassen und Fehlschlag bestätigen, minimal implementieren, laufen lassen, committen. Jede Aufgabe endet mit grünen Tests und einem Commit.
@@ -1396,19 +1396,21 @@ public class SwingPoolDetectorTests
     [Fact]
     public void HighsAndLowsAtTheSamePriceNeverCluster()
     {
-        // A swing high and a swing low at the same price hold opposite stops.
+        // A swing high and a swing low at the same price hold opposite stops, so they
+        // must stay separate pools however close they sit.
         var bars = BarBuilder.Create()
             .Bar(10m, 9m).Bar(11m, 10m)
-            .Bar(20m, 19m)                 // swing high at 20
+            .Bar(20m, 19m)                 // 2: swing high at 20
             .Bar(11m, 10m).Bar(11m, 10m)
-            .Bar(25m, 20m)                 // swing low at 20
-            .Bar(26m, 25m).Bar(27m, 26m)
+            .Bar(30m, 25m).Bar(31m, 26m)   // lift price so a trough can form at 20
+            .Bar(28m, 20m)                 // 7: swing low at 20
+            .Bar(32m, 25m).Bar(33m, 26m)
             .Build();
 
         var (_, pools) = Run(bars);
 
-        Assert.Contains(pools, p => p.Side == PoolSide.BuySide);
-        Assert.Contains(pools, p => p.Side == PoolSide.SellSide);
+        Assert.Equal(20m, pools.Single(p => p.Side == PoolSide.BuySide).Price);
+        Assert.Equal(20m, pools.Single(p => p.Side == PoolSide.SellSide).Price);
         Assert.All(pools, p => Assert.Equal(PoolType.SingleSwing, p.Type));
     }
 
@@ -5290,8 +5292,10 @@ public class ProvisionalArmedTests
         var engine = new StopHuntEngine(new StopHuntSettings());
         for (var i = 0; i < bars.Count; i++) engine.ProcessBar(bars, i);
 
+        // High pierces the level; the low stays above the reclaim buffer (19997.50), so
+        // the sweep is still armed rather than already confirmed.
         var sweepBar = new Bar(bars.Count, bars[^1].CloseTimeUtc, bars[^1].CloseTimeUtc.AddMinutes(1),
-                               20001m, 20003m, 19995m, 19999m, 100m, []);
+                               20001m, 20003m, 19999m, 20002m, 100m, []);
         bars.Add(sweepBar);
         engine.ProcessBar(bars, bars.Count - 1);
 
@@ -5519,8 +5523,6 @@ namespace StopHunt.Rendering;
 internal sealed record RenderScope(
     int FirstVisibleBar,
     int LastVisibleBar,
-    int Left,
-    int Right,
     Func<int, int> XOfBar,
     Func<decimal, int> YOfPrice)
 {
@@ -5745,8 +5747,6 @@ In `src/StopHunt/StopHuntIndicator.cs` ergänzen:
         var scope = new Rendering.RenderScope(
             FirstVisibleBar: Math.Max(0, FirstVisibleBarNumber),
             LastVisibleBar: Math.Min(_bars.Count - 1, LastVisibleBarNumber),
-            Left: Container.Region.Left,
-            Right: Container.Region.Right,
             XOfBar: ChartInfo.GetXByBar,
             YOfPrice: ChartInfo.GetYByPrice);
 
