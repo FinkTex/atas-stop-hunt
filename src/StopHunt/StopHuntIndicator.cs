@@ -1,6 +1,5 @@
 using System.ComponentModel;
 using System.ComponentModel.DataAnnotations;
-using System.Drawing;
 using ATAS.Indicators;
 using StopHunt.Core;
 
@@ -27,20 +26,6 @@ public class StopHuntIndicator : Indicator
         SubscribeToDrawingEvents(DrawingLayouts.Final);
         DrawAbovePrice = false;
     }
-
-    /// <summary>
-    /// Redraw-only pass: repaints the chart without re-running detection. Used by
-    /// display-only settings (e.g. MinScore, the Show* toggles) where the underlying
-    /// events are unchanged and only what gets drawn should change.
-    ///
-    /// <see cref="ExtendedIndicator.RedrawChart"/> takes a mandatory <see cref="RedrawArg"/>
-    /// rather than being parameterless (the plan assumed a no-arg overload; see
-    /// docs/atas-api-notes.md). An empty region combined with ForceRedraw requests a full
-    /// repaint rather than a specific rectangle, which is the closest match to "redraw
-    /// everything" for a settings change whose effect isn't confined to one area.
-    /// </summary>
-    private void RedrawDisplay() =>
-        RedrawChart(new RedrawArg(Rectangle.Empty) { ForceRedraw = true });
 
     // ===================== Modules =====================
 
@@ -390,12 +375,19 @@ public class StopHuntIndicator : Indicator
         set { _settings.ReclaimSpeedRef = value; RecalculateValues(); }
     }
 
+    // MinScore is conceptually a display filter over already-recorded events, so it
+    // should only need a repaint, not a recalculation — RedrawChart(RedrawArg) is the
+    // candidate for that (see docs/atas-api-notes.md: the shape of RedrawArg is
+    // reflection-verified, but whether it actually repaints the chart in ATAS has never
+    // been executed/observed). Until Task 16's manual verification in the platform
+    // confirms that, this stays on RecalculateValues() — a wasted recalculation is a far
+    // smaller problem than a checkbox that silently stops updating the chart.
     [Display(Name = "Min Score to Display (0 = show all)", GroupName = "Score", Order = 630)]
     [Range(0, 10)]
     public double MinScore
     {
         get => _settings.MinScore;
-        set { _settings.MinScore = value; RedrawDisplay(); }
+        set { _settings.MinScore = value; RecalculateValues(); }
     }
 
     // ===================== Display =====================
@@ -404,35 +396,35 @@ public class StopHuntIndicator : Indicator
     public bool ShowPoolLines
     {
         get => _settings.ShowPoolLines;
-        set { _settings.ShowPoolLines = value; RedrawDisplay(); }
+        set { _settings.ShowPoolLines = value; RecalculateValues(); }
     }
 
     [Display(Name = "Show Sweep Zones", GroupName = "Display", Order = 710)]
     public bool ShowSweepZones
     {
         get => _settings.ShowSweepZones;
-        set { _settings.ShowSweepZones = value; RedrawDisplay(); }
+        set { _settings.ShowSweepZones = value; RecalculateValues(); }
     }
 
     [Display(Name = "Show Markers", GroupName = "Display", Order = 720)]
     public bool ShowMarkers
     {
         get => _settings.ShowMarkers;
-        set { _settings.ShowMarkers = value; RedrawDisplay(); }
+        set { _settings.ShowMarkers = value; RecalculateValues(); }
     }
 
     [Display(Name = "Show Armed Markers", GroupName = "Display", Order = 730)]
     public bool ShowArmedMarkers
     {
         get => _settings.ShowArmedMarkers;
-        set { _settings.ShowArmedMarkers = value; RedrawDisplay(); }
+        set { _settings.ShowArmedMarkers = value; RecalculateValues(); }
     }
 
     [Display(Name = "Show Score Label", GroupName = "Display", Order = 740)]
     public bool ShowScoreLabel
     {
         get => _settings.ShowScoreLabel;
-        set { _settings.ShowScoreLabel = value; RedrawDisplay(); }
+        set { _settings.ShowScoreLabel = value; RecalculateValues(); }
     }
 
     [Display(Name = "Consumed Pool Visible Bars", GroupName = "Display", Order = 750)]
@@ -448,7 +440,7 @@ public class StopHuntIndicator : Indicator
     public int PoolLineMinWidth
     {
         get => _settings.PoolLineMinWidth;
-        set { _settings.PoolLineMinWidth = value; RedrawDisplay(); }
+        set { _settings.PoolLineMinWidth = value; RecalculateValues(); }
     }
 
     [Display(Name = "Pool Line Max Width", GroupName = "Display", Order = 770)]
@@ -456,7 +448,7 @@ public class StopHuntIndicator : Indicator
     public int PoolLineMaxWidth
     {
         get => _settings.PoolLineMaxWidth;
-        set { _settings.PoolLineMaxWidth = value; RedrawDisplay(); }
+        set { _settings.PoolLineMaxWidth = value; RecalculateValues(); }
     }
 
     [Display(Name = "Buy-Side Colour", GroupName = "Display", Order = 780)]
