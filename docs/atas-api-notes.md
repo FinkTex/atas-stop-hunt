@@ -613,4 +613,3 @@ tool) — so this section is the only record of these findings.
   RedrawArg(Rectangle.Empty) { ForceRedraw = true })` repaints the chart. If it does,
   swapping the display-only setters from `RecalculateValues()` to that call becomes a
   safe, verified optimization for whichever task touches `StopHuntIndicator.cs` next.
->>>>>>> wt/task-13
