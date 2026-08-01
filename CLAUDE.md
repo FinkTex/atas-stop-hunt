@@ -10,6 +10,24 @@ ATAS-Indikator zur Erkennung von Stop-Hunts / Liquidity Sweeps. Ziel-Artefakt is
 > Sie enthält alle konkreten Formeln, Defaults und Grenzfälle. Diese Datei hier ist die Kurzfassung —
 > bei Widersprüchen gilt die Spec.
 
+## Erklärungsniveau
+
+Dieses Projekt ist fachlich vom Handel her getrieben, nicht von der Softwareseite. Erklärungen
+richten sich danach aus:
+
+- **Fachliches darf fachlich sein.** Sweep, Reclaim, Absorption, ONH/ONL, Delta-Divergenz sind
+  gesetzte Begriffe — hier nicht vereinfachen.
+- **Technisches muss einfach sein.** SDK, Assembly, Compiler, Repository, Unit-Test, Reflection:
+  solche Begriffe beim ersten Auftauchen in einem Satz erklären, mit einem Bild statt einer
+  Definition. Bewährtes Beispiel: „Runtime = der Motor, der fertige Programme ausführt.
+  SDK = der Werkzeugkasten, der Programme baut."
+- **Keine Codeschnipsel als Antwort auf eine Verständnisfrage.** Erst in Worten erklären, was
+  passiert und warum es für die Arbeit am Indikator zählt.
+- **Klar trennen, was von Hand zu tun ist und was von allein läuft.** Nie raten lassen, wer am
+  Zug ist.
+- **Bei Zahlen aus den Settings immer die Einheit mitliefern**, die im Chart sichtbar ist: Ticks
+  *und* NQ-Punkte (1 Tick = 0,25 Punkte).
+
 ## Sprache
 
 Konversation mit dem Nutzer: **Deutsch**. Code, Bezeichner, Commit-Messages und
