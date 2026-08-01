@@ -557,3 +557,18 @@ The second argument to `GetYByPrice` made no visible difference on a linear pric
 likely selects linear versus logarithmic scaling, so it would only matter on a log-scaled chart.
 
 **Do not use `IIndicatorContainer.GetYByValue` for price-panel overlays.**
+
+---
+
+## Visible-bar range — name-level check only, 2026-08-01
+
+The plan's Task 15 reads `FirstVisibleBarNumber` / `LastVisibleBarNumber` directly on the indicator.
+A metadata string scan of `ATAS.Indicators.dll` confirms both names exist, and `get_FirstVisibleBarNumber`
+confirms at least one of them is a property rather than a field or a local. `FirstVisibleBar`,
+`LastVisibleBar`, `VisibleBarsCount` and `BarsWidth` also exist as names.
+
+**This is existence, not a signature.** The declaring type was not established — they may live on
+`Indicator`/`ExtendedIndicator` or on `IChartContainer` (reachable via `ChartInfo.PriceChartContainer`,
+which is where the coordinate conversions turned out to live). Whoever implements the renderers should
+let the compiler settle it and record the answer here, rather than assuming the plan guessed the
+receiver correctly — it guessed wrong for `GetYByPrice`.
