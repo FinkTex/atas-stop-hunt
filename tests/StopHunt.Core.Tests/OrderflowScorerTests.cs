@@ -162,6 +162,46 @@ public class OrderflowScorerTests
         Assert.Equal(0, metrics.FailedImbalanceCount);
     }
 
+    [Fact]
+    public void ImbalancesAcrossAGapInTheFootprintAreNotCounted()
+    {
+        // Level+0.50 is missing - a zero-volume tick the footprint never recorded. The
+        // cell at Level+0.75 is therefore two ticks from its nearest surviving neighbour
+        // (Level+0.25), not one, and must not be counted even though the ratio would
+        // otherwise qualify (90 vs 10).
+        var bars = BarsWithSweepLevels(
+            (Level, 10m, 10m),
+            (Level + 0.25m, 10m, 90m),
+            (Level + 0.75m, 10m, 90m));
+
+        var metrics = new OrderflowScorer(new StopHuntSettings())
+            .ComputeMetrics(bars, Geometry(extreme: Level + 0.75m));
+
+        Assert.Equal(1, metrics.FailedImbalanceCount);   // only the genuinely adjacent pair
+    }
+
+    [Fact]
+    public void CountsStackedSellImbalancesBelowTheLevel()
+    {
+        // Mirrors the buy-side stacking test, and also covers the adjacency fix: Level-0.75
+        // is missing, so the extreme cell at Level-1.00 is two ticks from its nearest
+        // surviving neighbour and must not count despite an otherwise qualifying ratio.
+        var bars = BarBuilder.Create()
+            .Bar(Level + 5m, Level, volume: 100m)
+            .Bar(Level + 2m, Level - 2m)
+            .WithLevels(
+                (Level, 10m, 10m),
+                (Level - 0.25m, 90m, 10m),
+                (Level - 0.50m, 90m, 10m),
+                (Level - 1.00m, 90m, 10m))
+            .Build();
+
+        var metrics = new OrderflowScorer(new StopHuntSettings())
+            .ComputeMetrics(bars, Geometry(side: PoolSide.SellSide, extreme: Level - 1.00m));
+
+        Assert.Equal(2, metrics.FailedImbalanceCount);
+    }
+
     // ---- Volume ratio ----
 
     [Fact]
@@ -303,6 +343,7 @@ public class OrderflowScorerTests
         Assert.Equal(0m, metrics.TrappedVolume);
         Assert.Equal(0m, metrics.SweepDelta);
         Assert.Equal(1d, metrics.AbsorptionRatio);
+        Assert.Equal(1d, metrics.VolumeRatio);
         Assert.Equal(0, metrics.FailedImbalanceCount);
     }
 

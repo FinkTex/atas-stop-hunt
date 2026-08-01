@@ -129,7 +129,10 @@ public sealed class OrderflowScorer
     }
 
     /// <summary>Diagonal imbalances beyond the level. Buy side compares ask at a price to
-    /// bid one tick below; sell side mirrors it.</summary>
+    /// bid one tick below; sell side mirrors it. Footprint data omits ticks that traded zero
+    /// volume, so consecutive entries in <paramref name="aggregated"/> are not necessarily one
+    /// tick apart - a level is only compared against a genuine adjacent neighbour, never against
+    /// whatever the next surviving entry happens to be.</summary>
     private int CountFailedImbalances(
         IReadOnlyList<PriceLevel> aggregated, IReadOnlyList<PriceLevel> beyond, PoolSide side)
     {
@@ -147,6 +150,7 @@ public sealed class OrderflowScorer
             if (side == PoolSide.BuySide)
             {
                 if (i == 0) continue;
+                if (!IsOneTickApart(aggregated[i].Price, aggregated[i - 1].Price)) continue;
                 if (aggregated[i].AskVolume >= (decimal)_settings.ImbalanceRatio * aggregated[i - 1].BidVolume
                     && aggregated[i].AskVolume > 0m)
                     count++;
@@ -154,6 +158,7 @@ public sealed class OrderflowScorer
             else
             {
                 if (i == aggregated.Count - 1) continue;
+                if (!IsOneTickApart(aggregated[i].Price, aggregated[i + 1].Price)) continue;
                 if (aggregated[i].BidVolume >= (decimal)_settings.ImbalanceRatio * aggregated[i + 1].AskVolume
                     && aggregated[i].BidVolume > 0m)
                     count++;
@@ -161,6 +166,20 @@ public sealed class OrderflowScorer
         }
 
         return count;
+    }
+
+    /// <summary>True when two prices are exactly one tick apart. A missing cell in between
+    /// (a zero-volume tick the footprint never recorded) must not be mistaken for a diagonal
+    /// neighbour - skipping is the safe direction, since treating the gap as a zero-volume
+    /// cell would make any positive volume on the far side look like a maximal imbalance.</summary>
+    private bool IsOneTickApart(decimal a, decimal b)
+    {
+        if (_settings.TickSize <= 0m)
+            return false;
+
+        var gap = Math.Abs(a - b);
+        var tolerance = _settings.TickSize * 0.1m;
+        return Math.Abs(gap - _settings.TickSize) <= tolerance;
     }
 
     // ---- Score components, each 0-1 ----
