@@ -331,8 +331,11 @@ darin **nur über die Preis-Level jenseits des Pool-Levels** (bei Buy-Side: `pri
 | `TrappedVolume` | Summe `Volume` aller Level jenseits des Pool-Levels im Fenster | Kontrakte, die jetzt falsch positioniert sind. Die anschaulichste Kennzahl. |
 | `SweepDelta` | Summe `Delta` derselben Level | Aggression jenseits des Levels |
 | `AbsorptionRatio` | Volumen der Extrem-Preiszelle ÷ mittleres Volumen der `AbsorptionNeighbourCells` Nachbarzellen **in Richtung Pool-Level** (Buy-Side: darunter, Sell-Side: darüber) | Fingerabdruck des passiv nachfüllenden Liquiditäts-Bots |
-| `VolumeRatio` | Gesamtvolumen der Fenster-Bars ÷ SMA(Volumen, `VolumeAvgPeriod`) | Volumen-Spike |
+| `VolumeRatio` | Durchschnittsvolumen pro Bar im Fenster ÷ SMA(Volumen, `VolumeAvgPeriod`) der Bars vor dem Durchstich | Volumen-Spike |
 | `FailedImbalanceCount` | Zahl der Level jenseits des Pool-Levels mit diagonaler Imbalance. Buy-Side: `Ask[p] ≥ ImbalanceRatio × Bid[p−1]`. Sell-Side: `Bid[p] ≥ ImbalanceRatio × Ask[p+1]` | gestapelte Imbalances, die anschließend nicht trugen |
+
+Bewusst der Durchschnitt pro Bar, nicht die Summe: sonst würde ein länger dauernder Sweep
+allein durch seine Dauer wie ein Volumen-Spike aussehen.
 
 ### 7.4 Score-Komponenten (jeweils 0–1)
 
