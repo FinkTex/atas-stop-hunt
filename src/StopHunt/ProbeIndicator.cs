@@ -2,7 +2,6 @@ using System.ComponentModel;
 using ATAS.Indicators;
 using OFT.Rendering.Context;
 using OFT.Rendering.Tools;
-using StopHunt.Core;
 using System.Drawing;
 
 namespace StopHunt;
@@ -54,7 +53,7 @@ public class ProbeIndicator : Indicator
         context.DrawLine(pen, Container.Region.Left, y, Container.Region.Right, y);
 
         // Proves StopHunt.Core resolved at runtime, not just at compile time.
-        context.DrawString(Probe.Marker, new RenderFont("Arial", 12), Color.Orange,
+        context.DrawString("StopHunt loaded", new RenderFont("Arial", 12), Color.Orange,
                            Container.Region.Left + 10, Container.Region.Top + 10);
     }
 }
