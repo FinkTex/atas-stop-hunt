@@ -28,8 +28,56 @@ Testlage: **113 Tests grün**, Build warnungsfrei.
 | 16 Abnahme im Chart | offen, **braucht den Nutzer** |
 
 **Arbeitsweise:** Ausführung nach [`docs/superpowers/plans/2026-08-01-stop-hunt-indicator.md`](docs/superpowers/plans/2026-08-01-stop-hunt-indicator.md),
-ein Subagent je Aufgabe plus getrennte Prüfung. Fortschrittsprotokoll (nicht in Git):
-`.superpowers/sdd/2026-08-01-stop-hunt-indicator/progress.md`.
+ein Subagent je Aufgabe plus getrennte Prüfung. Vollständiges Protokoll aller Prüfbefunde:
+[`docs/handover/2026-08-01-progress-log.md`](docs/handover/2026-08-01-progress-log.md).
+
+---
+
+## ⚠️ Beim Wiedereinstieg zuerst lesen
+
+### 1. Offener kritischer Defekt — Pools altern nach der falschen Uhr
+
+**Symptom, wenn ungefixt:** Overnight-Hoch/Tief, Vortages- und Vorwochen-Level erscheinen im Chart
+**gar nicht**. Nur Swing-Level funktionieren. Zwei der drei Detektoren fallen lautlos aus.
+
+**Ursache:** `LiquidityPool.CreatedBarIndex` ist die Bar, die das Extrem *gebildet* hat. Session- und
+Referenz-Detektoren veröffentlichen den Pool aber erst beim Session-/Tages-/Wochenwechsel — auf M1
+rund 930 (Overnight) bis 1380 (Handelstag) Bars später. `PoolRegistry.RemoveStalePools` altert gegen
+`MaxPoolAgeBars` (500) und wirft den Pool deshalb in derselben Bar wieder weg, in der er entsteht.
+
+**Warum kein Test das findet:** Alle 150 Testszenarien umfassen 11–20 Bars innerhalb einer Session.
+Der Defekt braucht mehrere hundert Bars Abstand.
+
+**Vorgesehene Korrektur** (war zum Sitzungsende in Arbeit auf `wt/task-12`, Stand unbekannt —
+**prüfen, ob sie im Zweig schon enthalten ist**):
+
+- `LiquidityPool` bekommt zusätzlich `PublishedBarIndex`.
+- `PoolRegistry.Add` nimmt einen Bar-Index entgegen und setzt ihn; die drei Aufrufstellen im Engine
+  ziehen nach.
+- `RemoveStalePools` altert gegen `PublishedBarIndex` statt `CreatedBarIndex`.
+- `PoolStrengthCalculator` bleibt unverändert — für die *Stärke* ist „seit Entstehung" richtig.
+- Test ergänzen: ein Pool, dessen Entstehungs-Bar weiter zurückliegt als `MaxPoolAgeBars`, muss seine
+  Veröffentlichungs-Bar überleben.
+
+### 2. Zweig- und Arbeitskopien-Zustand
+
+- Arbeitszweig: **`feature/stop-hunt-indicator`**, zuletzt `cc0b1bd`, **135 Tests grün**.
+- **`wt/task-12` ist NICHT gemerged** — enthält `StopHuntEngine.cs` (Commit `6274d41`, 150 Tests) plus
+  ggf. die Korrektur aus Punkt 1. Erst prüfen, dann mergen.
+- Alle anderen `wt/*`-Zweige sind gemerged und können samt Arbeitskopien unter
+  `../atas-sh-wt/` entfernt werden (`git worktree remove`, dann `git branch -d`).
+
+### 3. Nächster Schritt
+
+Aufgabe 12 abschließen (Punkt 1 verifizieren, mergen), dann Aufgabe 14 → 15 → 16 nach Plan.
+Die Aufgaben-Briefings liegen fertig unter `.superpowers/sdd/2026-08-01-stop-hunt-indicator/`.
+
+### 4. Offene Punkte für die Abnahme (Aufgabe 16)
+
+- Prüfen, ob `RedrawChart(new RedrawArg(Rectangle.Empty){ForceRedraw=true})` den Chart wirklich neu
+  zeichnet. Falls ja, können `MinScore` und die Sichtbarkeits-Schalter von `RecalculateValues()` auf
+  den billigeren Redraw-Pfad wechseln.
+- Zurückgestellte Kleinbefunde stehen im Protokoll unter „minor (deferred)".
 
 > **Maßgebliches Dokument ist die Spec:**
 > [`docs/superpowers/specs/2026-08-01-stop-hunt-indicator-design.md`](docs/superpowers/specs/2026-08-01-stop-hunt-indicator-design.md)
