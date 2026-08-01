@@ -4277,4 +4277,389 @@ retuning the weights are expected to get."
 
 ---
 
-**Der Plan wird in Teilen geschrieben.** Tasks 12–16 folgen im nächsten Schritt.
+### Task 12: `StopHuntEngine`
+
+Die Verdrahtung. Danach ist die komplette Fachlogik fertig und mit synthetischen Bars nachweisbar — ohne dass ATAS je gestartet wurde.
+
+**Files:**
+- Create: `src/StopHunt.Core/SweepEvent.cs`
+- Create: `src/StopHunt.Core/StopHuntEngine.cs`
+- Create: `tests/StopHunt.Core.Tests/StopHuntEngineTests.cs`
+
+**Interfaces:**
+- Consumes: alles aus Tasks 2–11
+- Produces:
+  - `SweepEvent(SweepGeometry Geometry, OrderflowMetrics Orderflow, double Score)`
+  - `StopHuntEngine(StopHuntSettings settings)` mit `void ProcessBar(IReadOnlyList<Bar> bars, int barIndex)`, `IReadOnlyList<LiquidityPool> Pools`, `IReadOnlyList<SweepEvent> Events`, `IReadOnlyList<ArmedSweep> ArmedSweeps`, `void Reset()`
+
+- [ ] **Step 1: Failing tests schreiben**
+
+`tests/StopHunt.Core.Tests/StopHuntEngineTests.cs`:
+
+```csharp
+using StopHunt.Core;
+using Xunit;
+
+namespace StopHunt.Core.Tests;
+
+public class StopHuntEngineTests
+{
+    private static StopHuntEngine Run(IReadOnlyList<Bar> bars, StopHuntSettings? settings = null)
+    {
+        var engine = new StopHuntEngine(settings ?? new StopHuntSettings());
+        for (var i = 0; i < bars.Count; i++) engine.ProcessBar(bars, i);
+        return engine;
+    }
+
+    /// <summary>Two equal highs at 20000, a dip, then a sweep through to 20003 that
+    /// reclaims below 19997.50 on the next bar. Footprint on the sweep bar shows
+    /// aggressive buying into the high — the classic trapped-longs signature.</summary>
+    private static IReadOnlyList<Bar> EqualHighsThenSweep()
+        => BarBuilder.Create()
+            .Bar(19990m, 19980m)
+            .Bar(19992m, 19985m)
+            .Bar(20000m, 19990m)            // 2: first high
+            .Bar(19992m, 19985m)
+            .Bar(19991m, 19984m)
+            .Bar(20000m, 19990m)            // 5: second high, equal
+            .Bar(19992m, 19985m)
+            .Bar(19991m, 19984m)
+            .Bar(19993m, 19986m)
+            .Bar(20003m, 19995m)            // 9: sweeps through
+                .WithLevels(
+                    (20000.25m, 10m, 120m),
+                    (20000.50m, 8m, 100m),
+                    (20002.00m, 5m, 60m),
+                    (20003.00m, 4m, 150m))
+            .Bar(19999m, 19990m)            // 10: reclaims past the buffer
+            .Build();
+
+    [Fact]
+    public void DetectsAFullStopHuntEndToEnd()
+    {
+        var engine = Run(EqualHighsThenSweep());
+
+        var sweep = Assert.Single(engine.Events);
+        Assert.Equal(PoolSide.BuySide, sweep.Geometry.Side);
+        Assert.Equal(9, sweep.Geometry.ArmBarIndex);
+        Assert.Equal(10, sweep.Geometry.ConfirmBarIndex);
+    }
+
+    [Fact]
+    public void TheHuntedPoolIsTheEqualHighCluster()
+    {
+        var engine = Run(EqualHighsThenSweep());
+
+        Assert.Equal(PoolType.EqualHighLow, engine.Events[0].Geometry.Pool.Type);
+        Assert.Equal(20000m, engine.Events[0].Geometry.Pool.Price);
+    }
+
+    [Fact]
+    public void TrappedBuyersProduceANonZeroScore()
+    {
+        var engine = Run(EqualHighsThenSweep());
+
+        Assert.True(engine.Events[0].Score > 0d);
+        Assert.True(engine.Events[0].Orderflow.TrappedVolume > 0m);
+        Assert.True(engine.Events[0].Orderflow.SweepDelta > 0m);
+    }
+
+    [Fact]
+    public void ScoreAlwaysLandsOnTheZeroToTenScale()
+    {
+        var engine = Run(EqualHighsThenSweep());
+
+        Assert.InRange(engine.Events[0].Score, 0d, 10d);
+    }
+
+    [Fact]
+    public void TheSweptPoolIsMarkedConsumed()
+    {
+        var engine = Run(EqualHighsThenSweep());
+
+        var pool = engine.Events[0].Geometry.Pool;
+        Assert.Equal(PoolState.Consumed, pool.State);
+        Assert.Equal(9, pool.ConsumedBarIndex);
+    }
+
+    [Fact]
+    public void APenetrationThatNeverReturnsIsABreakoutNotAHunt()
+    {
+        // Same setup, but price stays above the level past the return window.
+        var builder = BarBuilder.Create()
+            .Bar(19990m, 19980m).Bar(19992m, 19985m)
+            .Bar(20000m, 19990m).Bar(19992m, 19985m).Bar(19991m, 19984m)
+            .Bar(20000m, 19990m).Bar(19992m, 19985m).Bar(19991m, 19984m).Bar(19993m, 19986m)
+            .Bar(20003m, 19995m);
+
+        for (var i = 0; i < 10; i++) builder.Bar(20010m, 20005m);
+
+        var engine = Run(builder.Build());
+
+        Assert.Empty(engine.Events);
+        Assert.Empty(engine.ArmedSweeps);
+    }
+
+    [Fact]
+    public void ABreakoutStillConsumesTheLiquidity()
+    {
+        // The stops were taken either way; the reclaim only decides the label.
+        var builder = BarBuilder.Create()
+            .Bar(19990m, 19980m).Bar(19992m, 19985m)
+            .Bar(20000m, 19990m).Bar(19992m, 19985m).Bar(19991m, 19984m)
+            .Bar(20000m, 19990m).Bar(19992m, 19985m).Bar(19991m, 19984m).Bar(19993m, 19986m)
+            .Bar(20003m, 19995m);
+
+        for (var i = 0; i < 10; i++) builder.Bar(20010m, 20005m);
+
+        var engine = Run(builder.Build());
+
+        Assert.Contains(engine.Pools, p => p.State == PoolState.Consumed);
+    }
+
+    [Fact]
+    public void DisabledModulesProduceNoPoolsOfThatKind()
+    {
+        var settings = new StopHuntSettings
+        {
+            EnableSwingPools = false,
+            EnableSessionPools = false,
+            EnableReferenceLevels = false
+        };
+
+        var engine = Run(EqualHighsThenSweep(), settings);
+
+        Assert.Empty(engine.Pools);
+        Assert.Empty(engine.Events);
+    }
+
+    [Fact]
+    public void PoolsCarryARefreshedStrength()
+    {
+        var engine = Run(EqualHighsThenSweep());
+
+        Assert.All(engine.Pools, p => Assert.InRange(p.Strength, 0m, 10m));
+    }
+
+    [Fact]
+    public void EveryPoolGetsAUniqueId()
+    {
+        var engine = Run(EqualHighsThenSweep());
+
+        var ids = engine.Pools.Select(p => p.Id).ToList();
+        Assert.Equal(ids.Count, ids.Distinct().Count());
+    }
+
+    [Fact]
+    public void MinScoreDoesNotSuppressEventRecording()
+    {
+        // MinScore is a display filter. Raising it must not change what was detected,
+        // so lowering it again brings the events back without recalculating.
+        var engine = Run(EqualHighsThenSweep(), new StopHuntSettings { MinScore = 10d });
+
+        Assert.Single(engine.Events);
+    }
+
+    [Fact]
+    public void ResetClearsPoolsAndEvents()
+    {
+        var engine = Run(EqualHighsThenSweep());
+
+        engine.Reset();
+
+        Assert.Empty(engine.Pools);
+        Assert.Empty(engine.Events);
+        Assert.Empty(engine.ArmedSweeps);
+    }
+
+    [Fact]
+    public void ReprocessingFromScratchAfterResetIsDeterministic()
+    {
+        var bars = EqualHighsThenSweep();
+        var engine = Run(bars);
+        var firstScore = engine.Events[0].Score;
+
+        engine.Reset();
+        for (var i = 0; i < bars.Count; i++) engine.ProcessBar(bars, i);
+
+        Assert.Single(engine.Events);
+        Assert.Equal(firstScore, engine.Events[0].Score, precision: 9);
+    }
+
+    [Fact]
+    public void BarsWithoutFootprintStillProduceAnEvent()
+    {
+        // Historical data without footprint must degrade to geometry, not vanish.
+        var bars = BarBuilder.Create()
+            .Bar(19990m, 19980m).Bar(19992m, 19985m)
+            .Bar(20000m, 19990m).Bar(19992m, 19985m).Bar(19991m, 19984m)
+            .Bar(20000m, 19990m).Bar(19992m, 19985m).Bar(19991m, 19984m).Bar(19993m, 19986m)
+            .Bar(20003m, 19995m)
+            .Bar(19999m, 19990m)
+            .Build();
+
+        var engine = Run(bars);
+
+        Assert.Single(engine.Events);
+        Assert.Equal(0m, engine.Events[0].Orderflow.TrappedVolume);
+    }
+}
+```
+
+- [ ] **Step 2: Tests laufen lassen, Fehlschlag bestätigen**
+
+Run: `dotnet test tests/StopHunt.Core.Tests --filter StopHuntEngineTests`
+Expected: FAIL — `StopHuntEngine` existiert nicht.
+
+- [ ] **Step 3: `SweepEvent` schreiben**
+
+`src/StopHunt.Core/SweepEvent.cs`:
+
+```csharp
+namespace StopHunt.Core;
+
+/// <summary>A confirmed stop hunt: geometry, what the footprint said, and the resulting grade.</summary>
+public sealed record SweepEvent(SweepGeometry Geometry, OrderflowMetrics Orderflow, double Score)
+{
+    public LiquidityPool Pool => Geometry.Pool;
+    public PoolSide Side => Geometry.Side;
+    public int ArmBarIndex => Geometry.ArmBarIndex;
+    public int ConfirmBarIndex => Geometry.ConfirmBarIndex;
+    public decimal ExtremePrice => Geometry.ExtremePrice;
+}
+```
+
+- [ ] **Step 4: `StopHuntEngine` schreiben**
+
+`src/StopHunt.Core/StopHuntEngine.cs`:
+
+```csharp
+using StopHunt.Core.Detectors;
+
+namespace StopHunt.Core;
+
+/// <summary>
+/// Wires the pipeline: detectors feed the registry, the registry feeds the tracker,
+/// confirmed sweeps get scored. Holds no ATAS types, so the whole detection path can
+/// be exercised against synthetic bars.
+/// </summary>
+public sealed class StopHuntEngine
+{
+    private readonly StopHuntSettings _settings;
+    private readonly PoolRegistry _registry;
+    private readonly SweepTracker _tracker;
+    private readonly OrderflowScorer _scorer;
+
+    private readonly SwingPoolDetector _swings;
+    private readonly SessionPoolDetector _sessions;
+    private readonly ReferenceLevelDetector _references;
+
+    private readonly List<SweepEvent> _events = [];
+    private int _nextPoolId;
+
+    public StopHuntEngine(StopHuntSettings settings)
+    {
+        _settings = settings ?? throw new ArgumentNullException(nameof(settings));
+
+        var clock = new SessionClock(_settings);
+        _registry = new PoolRegistry(_settings);
+        _tracker = new SweepTracker(_settings);
+        _scorer = new OrderflowScorer(_settings);
+
+        _swings = new SwingPoolDetector(_settings, NextPoolId);
+        _sessions = new SessionPoolDetector(_settings, clock, NextPoolId);
+        _references = new ReferenceLevelDetector(_settings, clock, NextPoolId);
+    }
+
+    public IReadOnlyList<LiquidityPool> Pools => _registry.AllPools;
+    public IReadOnlyList<SweepEvent> Events => _events;
+    public IReadOnlyList<ArmedSweep> ArmedSweeps => _tracker.ArmedSweeps;
+
+    private int NextPoolId() => _nextPoolId++;
+
+    public void Reset()
+    {
+        _registry.Reset();
+        _tracker.Reset();
+        _swings.Reset();
+        _sessions.Reset();
+        _references.Reset();
+        _events.Clear();
+        _nextPoolId = 0;
+    }
+
+    public void ProcessBar(IReadOnlyList<Bar> bars, int barIndex)
+    {
+        ArgumentNullException.ThrowIfNull(bars);
+
+        if (barIndex < 0 || barIndex >= bars.Count)
+            throw new ArgumentOutOfRangeException(nameof(barIndex));
+
+        var bar = bars[barIndex];
+
+        CollectPools(bars, barIndex, bar);
+
+        // Touch counts, prominence, ageing and strength, before the tracker looks at the set.
+        _registry.OnBar(bar, barIndex);
+
+        var result = _tracker.OnBar(_registry.ActivePools, bar);
+
+        // Penetration consumes the liquidity whether or not a reclaim follows.
+        foreach (var pool in result.NewlyArmed)
+            _registry.MarkConsumed(pool, barIndex);
+
+        foreach (var geometry in result.Confirmed)
+        {
+            var metrics = _scorer.ComputeMetrics(bars, geometry);
+            _events.Add(new SweepEvent(geometry, metrics, _scorer.ComputeScore(metrics, geometry)));
+        }
+    }
+
+    private void CollectPools(IReadOnlyList<Bar> bars, int barIndex, Bar bar)
+    {
+        // Swing pools are published retroactively, anchored SwingStrength bars back. That
+        // cannot miss a sweep: a confirmed swing high is strictly the highest of its window,
+        // so the bars between the pivot and now never traded through it.
+        if (_settings.EnableSwingPools)
+            foreach (var pool in _swings.OnBar(bars, barIndex))
+                _registry.Add(pool);
+
+        if (_settings.EnableSessionPools)
+            foreach (var pool in _sessions.OnBar(bar))
+                _registry.Add(pool);
+
+        if (_settings.EnableReferenceLevels)
+            foreach (var pool in _references.OnBar(bar))
+                _registry.Add(pool);
+    }
+}
+```
+
+- [ ] **Step 5: Tests laufen lassen und grün bestätigen**
+
+Run: `dotnet test tests/StopHunt.Core.Tests --filter StopHuntEngineTests`
+Expected: PASS, 14 Tests.
+
+- [ ] **Step 6: Gesamte Suite laufen lassen**
+
+Run: `dotnet test`
+Expected: PASS. Ab hier ist die komplette Fachlogik nachgewiesen, ohne dass ATAS je gestartet wurde.
+
+- [ ] **Step 7: Commit**
+
+```bash
+git add -A
+git commit -m "Wire the detection pipeline together in StopHuntEngine
+
+Detectors feed the registry, the registry feeds the tracker, confirmed sweeps get
+scored. The engine holds no ATAS types, so the full path from raw bars to a graded
+event is covered by tests that never start the platform.
+
+Swing pools are published retroactively, anchored SwingStrength bars back, which
+cannot miss a sweep: a confirmed swing high is strictly the highest of its window,
+so the bars between the pivot and now never traded through it."
+```
+
+---
+
+**Der Plan wird in Teilen geschrieben.** Tasks 13–16 (ATAS-Adapter, Rendering, Abnahme) folgen im nächsten Schritt.
