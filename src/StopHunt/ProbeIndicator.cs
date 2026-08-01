@@ -53,8 +53,10 @@ public class ProbeIndicator : Indicator
         var pen = new RenderPen(Color.Orange, 2);
         context.DrawLine(pen, Container.Region.Left, y, Container.Region.Right, y);
 
-        // Draw enum name from StopHunt.Core to prove both assemblies resolved at runtime.
-        context.DrawString(nameof(PoolSide), new RenderFont("Arial", 12), Color.Orange,
+        // typeof(PoolSide) forces runtime type resolution and assembly load. If StopHunt.Core.dll
+        // is missing, this line will throw. Seeing the assembly name on screen is proof both loaded.
+        context.DrawString(typeof(PoolSide).Assembly.GetName().Name ?? "unknown",
+                           new RenderFont("Arial", 12), Color.Orange,
                            Container.Region.Left + 10, Container.Region.Top + 10);
     }
 }
