@@ -374,9 +374,31 @@ erfordern.
 
 ## 8. Settings
 
+### 8.0 Grundanforderung
+
+**Jeder** in dieser Spec genannte Parameter ist im ATAS-Einstellungsdialog des Indikators sichtbar
+und änderbar. Keine der Zahlen — weder Toleranzen noch Zeitfenster, Typ-Gewichte, Score-Gewichte
+oder Referenzwerte — darf im Code festverdrahtet sein. Ein Wert, der nur im Quelltext steht, ist ein
+Fehler und muss in den Settings nachgezogen werden.
+
+Daraus folgen vier konkrete Implementierungsanforderungen:
+
+1. **Öffentliche Properties mit `[Display]`-Attribut**, mit `GroupName` (die sechs Gruppen unten),
+   `Name` und `Order` für eine stabile, lesbare Reihenfolge im Dialog.
+2. **Sofortige Wirkung.** Jeder Setter ruft `RecalculateValues()` auf, damit eine Änderung direkt im
+   Chart sichtbar wird — ohne Chart-Neuladen und ohne Indikator neu hinzuzufügen. Das ist der
+   Unterschied zwischen brauchbarem Kalibrieren und Frust.
+3. **Wertebereiche.** Parameter, bei denen unsinnige Eingaben die Logik brechen (Tick-Toleranzen,
+   Perioden, Gewichte), bekommen `[Range]`-Grenzen. Gewichte 0–1, Tick-Werte ≥ 0, Perioden ≥ 1.
+4. **Persistenz.** Die Werte werden mit dem Chart-Template gespeichert — Standardverhalten von ATAS,
+   sofern es echte Properties sind. Eine einmal gefundene Einstellung überlebt damit den Neustart.
+
+### 8.1 Parameter
+
 Gruppen: `Module` · `Pools` · `Sessions` · `Sweep` · `Score` · `Darstellung`
 
-Alle Tick-Defaults sind auf **NQ** kalibriert.
+Alle Tick-Defaults sind auf **NQ** kalibriert. Die Werte in der Spalte „Default" sind Startwerte für
+die Kalibrierung, keine Festlegungen.
 
 ### Module
 
