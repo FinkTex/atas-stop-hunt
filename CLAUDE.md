@@ -3,12 +3,15 @@
 ATAS-Indikator zur Erkennung von Stop-Hunts / Liquidity Sweeps. Ziel-Artefakt ist eine
 .NET-DLL, die in ATAS als Indikator geladen wird.
 
-Status: Design-Phase. Noch kein Code. Spec entsteht unter `docs/superpowers/specs/`.
+**Status:** Design abgestimmt, noch kein Code. Nächster Schritt: Spec nach
+`docs/superpowers/specs/` schreiben, dann Implementierungsplan.
 
 ## Sprache
 
 Konversation mit dem Nutzer: **Deutsch**. Code, Bezeichner, Commit-Messages und
 Code-Kommentare: **Englisch**.
+
+---
 
 ## Zielumgebung
 
@@ -16,23 +19,196 @@ Code-Kommentare: **Englisch**.
 |---|---|
 | ATAS-Version | 8.0.14.396 |
 | Installationspfad | `C:\Program Files (x86)\ATAS Platform` |
+| **Target Framework** | **`net10.0-windows`** — ATAS 8.0.14 ist selbst auf .NET 10 gebaut (per Reflection verifiziert) |
 | Referenz-Assemblies | `ATAS.Indicators.dll`, `ATAS.Indicators.Technical.dll`, `ATAS.DataFeedsCore.dll`, `ATAS.Types.dll`, `OFT.Rendering.dll`, `OFT.Attributes.dll`, `Utils.Common.dll` |
-| Deploy-Ziel | `%APPDATA%\ATAS\Indicators\<name>.dll` |
-| Assembly-Architektur | MSIL (ATAS-Prozess ist x86-Build-Verzeichnis, Assemblies sind AnyCPU) |
+| Deploy-Ziel | `%APPDATA%\ATAS\Indicators\StopHunt.dll` |
+| Zielmarkt | Futures (CME / Eurex) |
+| Chart-Typen | Zeit-Charts (M1–M15) **und** Tick-/Volumen-Charts |
 
-## Build
+### Build — offener Blocker
 
-- **Noch offen:** Auf dieser Maschine ist **kein .NET SDK installiert** — nur die Runtimes
-  7.0.0 / 8.0.3 / 10.0.3. Für `dotnet build` muss das .NET 8 SDK nachinstalliert werden.
-- Referenzen auf die ATAS-DLLs per `<Reference>` mit `<Private>false</Private>`, damit beim
-  Deploy nur die eigene DLL kopiert wird.
-- ATAS lädt Indikator-DLLs beim Start. Eine geladene DLL ist gesperrt: vor dem Rebuild ATAS
-  schließen, sonst schlägt das Kopieren fehl.
+Auf dieser Maschine ist **kein .NET SDK installiert**, nur die Runtimes 7.0.0 / 8.0.3 / 10.0.3.
+Vor dem ersten Build nötig:
 
-## Konventionen
+```
+winget install Microsoft.DotNet.SDK.10
+```
 
-- Indikator-Klassen erben von `ATAS.Indicators.Indicator`, Rendering über
+Weitere Build-Hinweise:
+
+- ATAS-Referenzen mit `<Private>false</Private>`, damit beim Deploy nur die eigene DLL kopiert wird.
+- ATAS sperrt geladene Indikator-DLLs. **Vor jedem Rebuild ATAS schließen**, sonst schlägt das
+  Kopieren fehl.
+- Die exakte ATAS-API-Oberfläche (`IndicatorCandle`, Footprint-Zugriff, `RenderContext`) ist noch
+  **nicht verifiziert**. Vor dem ersten Code die installierten DLLs per Reflection spiegeln und
+  Signaturen prüfen — nicht gegen eine vermutete API schreiben.
+
+---
+
+## Fachliches Modell
+
+### Grundprinzip
+
+Ein Stop-Hunt ist: Preis handelt durch einen Liquiditäts-Pool (löst die dort liegenden Stops aus)
+und kehrt innerhalb eines Zeitfensters zurück.
+
+Zwei Festlegungen, die aus der Abstimmung mit dem Nutzer stammen und **nicht wieder aufgeweicht
+werden dürfen**:
+
+1. **Die Durchstich-Tiefe ist kein Kriterium.** Der Markt kann 5–10 Ticks über das Level gehen und
+   damit die Liquidität vollständig abgreifen. Es gibt **keinen Max-Tiefen-Filter**. Die Tiefe wird
+   nur als beschreibende Metrik erfasst. Mindesttiefe ist rein physikalisch: ≥ 1 Tick *durch* das
+   Level, sonst wurde kein Stop ausgelöst.
+2. **Das Rückkehr-Zeitfenster ist die einzige Abgrenzung zum echten Ausbruch.** Reclaim im Fenster
+   = Hunt. Kein Reclaim = Breakout.
+
+Daraus folgt: *Jeder* Durchstich verbraucht die Liquidität, egal ob Hunt oder Ausbruch. Der Reclaim
+entscheidet nur über das **Label**, nicht darüber, ob die Stops geholt wurden. Ein penetrierter Pool
+wird in beiden Fällen auf `Consumed` gesetzt.
+
+### Zeitmessung
+
+Intern wird **in Sekunden** gemessen, nicht in Bars — nur so funktioniert das Rückkehrfenster auf
+Tick- und Volumen-Charts, wo Bars nicht zeitgleich lang sind. Ein optionales Bar-Limit gibt es
+zusätzlich als Deckel (0 = aus).
+
+### Zustandsautomat (je Pool)
+
+```
+Idle ──Preis handelt ≥1 Tick durch das Level──▶ Armed
+                                                 │
+        Reclaim um Puffer, innerhalb Fenster ────┼──▶ Confirmed   → Event + voller Marker
+                                                 │
+        Fenster abgelaufen ohne Reclaim ─────────┴──▶ Expired     → echter Ausbruch, Marker weg
+```
+
+- `Armed` zeichnet einen gedimmten Marker als Frühwarnung. Dieser Marker **verschwindet bei
+  `Expired` wieder** — bewusster, gekennzeichneter Repaint. Das ist gewollt, kein Bug.
+- Reclaim gilt erst als vollzogen, wenn der Preis das Level um einen konfigurierbaren **Puffer**
+  (Default 2–3 Ticks) wieder in die Gegenrichtung durchhandelt. Filtert Gesäge direkt am Level.
+- **Der Score ist kein Gate.** Die Geometrie entscheidet, *ob* ein Event entsteht; der Score
+  bestimmt nur Farbe und Intensität des Markers. Ein optionaler `MinScore`-Filter blendet schwache
+  Events aus (Default 0 = alles zeigen).
+
+### Liquiditäts-Pools
+
+Drei Detektoren, jeweils einzeln abschaltbar:
+
+| Detektor | Inhalt |
+|---|---|
+| **Swing / Equal H-L** | Fraktale (Default 2 Bars links/rechts). Swing-Extrema innerhalb der Toleranz (Default 2 Ticks) werden zu **einem** Equal-High/Low-Pool verschmolzen, mit Stärke-Bonus je Mitglied. Hauptlieferant. |
+| **Session + IB** | Asia-/London-/RTH-Range, Initial Balance (erste 60 Min RTH). Ein laufendes Session-Extrem ist beweglich und **noch kein Pool** — es friert erst mit Session-Ende ein. Zeiten konfigurierbar, Default-Satz CME in Börsenzeit. |
+| **Referenz-Level** | PDH / PDL / PDC, PWH / PWL. Statisch, billig. |
+
+**Bewusst weggelassen:** Volume-Profile-Kanten (VAH/VAL/POC), DOM-/Iceberg-/Spoofing-Modul,
+Trade-Size-Fingerprint. Das DOM-Modul flog raus, weil ATAS kein historisches Level 2 speichert —
+es wäre live-only und nicht backtestbar.
+
+### Pool-Stärke — Skala 0–10
+
+Multiplikativ aus vier Faktoren:
+
+| Faktor | Begründung |
+|---|---|
+| Typ-Basisgewicht | Equal Highs > Session-Extrem > PDH/PDL > einzelner Swing. Je sichtbarer für alle, desto mehr Stops. |
+| Berührungszahl | Jede abgewiesene Berührung hinterlässt neue Stops und zieht Breakout-Orders an. Stärkster dynamischer Faktor. |
+| Prominenz | Wie weit sich der Preis nach Bildung vom Level entfernt hat. Herausstechende Levels sind sichtbarere Referenzen. |
+| Alter | Wächst bis zu einer Obergrenze, dann Plateau. Ab `MaxPoolAge` fliegt der Pool raus. |
+
+Pools innerhalb der Merge-Toleranz werden zusammengefasst (verhindert Linien-Bündel).
+
+### Event-Metriken
+
+**Geometrie:** Pool-Typ + Stärke (0–10) · Penetration in Ticks · Dauer jenseits des Levels in
+Sekunden · Reclaim-Geschwindigkeit in Ticks/s
+
+**Orderflow** (alle aus Footprint-Daten — historisch reproduzierbar, überleben Chart-Reload):
+
+| Metrik | Aussage |
+|---|---|
+| **Trapped Volume** | Kontrakte, die jenseits des Levels gehandelt wurden = Zahl der jetzt falsch positionierten Trader. Anschaulichste Kennzahl. |
+| **Delta-Divergenz** | Aggressiv ins Hoch gekauft, Preis fällt trotzdem zurück → die Käufer *waren* die Stops. Kernsignal. |
+| **Absorption-Ratio** | Volumen in der Extrem-Preiszelle gegenüber Nachbarzellen bei ausbleibendem Preisfortschritt. Fingerabdruck des passiv nachfüllenden Liquiditäts-Bots. |
+| **Volumen-Spike** | Volumen jenseits des Levels gegen gleitenden Durchschnitt. |
+| **Versagte Imbalances** | Gestapelte Imbalances im Docht, die anschließend nicht trugen. |
+
+### Score — Skala 0–10
+
+Startgewichte, alle in den Settings änderbar:
+
+| Komponente | Gewicht |
+|---|---|
+| Delta-Divergenz | 35 % |
+| Absorption | 25 % |
+| Volumen-Spike | 20 % |
+| Versagte Imbalances | 10 % |
+| Reclaim-Geschwindigkeit | 10 % |
+
+Diese Gewichte sind eine **begründete Vermutung, keine Wahrheit**. Der Nutzer will sie an echten
+Charts nachjustieren — deshalb müssen alle Tuning-Parameter in den Settings offen liegen, damit
+Nachjustieren kein Rekompilieren erfordert.
+
+### Darstellung
+
+Bewusst schlank. **Keine Alerts, keine HUD-Textbox, kein Score-Sub-Panel** — vom Nutzer abgewählt.
+
+- **Pool-Linien** — horizontal ab Entstehungs-Bar. Farbe nach Seite: *Buy-Side* (über Hochs) /
+  *Sell-Side* (unter Tiefs). Deckkraft und Dicke skalieren mit der Stärke 0–10. Verbrauchte Pools
+  werden gestrichelt/ausgegraut noch N Bars weitergezeichnet, statt zu verschwinden.
+- **Sweep-Zone** — Rechteck vom Pool-Level bis zum Durchstich-Extrem, über die Bars von `Armed`
+  bis `Confirmed`. Die Ernte-Zone.
+- **Marker** — Dreieck am Bestätigungs-Bar, Farbintensität nach Score. `Armed` als hohle, gedimmte
+  Variante. Score-Zahl als kleines Label, abschaltbar.
+
+Jedes Element einzeln in den Settings abschaltbar.
+
+---
+
+## Architektur
+
+Ein Projekt, eine DLL. Fachlogik in `Core/` mit reinen POCO-Ein-/Ausgaben, **ohne ATAS-Typen** —
+dadurch mit synthetischen Bars unit-testbar, ohne ATAS zu starten. Nur `StopHuntIndicator.cs`
+spricht mit ATAS.
+
+```
+src/StopHunt/
+  Core/
+    LiquidityPool.cs          Preis, Typ, Seite, Alter, Berührungen, Stärke, Zustand
+    PoolRegistry.cs           aktive Pools, Merging innerhalb Toleranz, Ausaltern
+    Detectors/
+      SwingPoolDetector.cs        Fraktale + Equal-High/Low-Clustering
+      SessionPoolDetector.cs      Asia/London/RTH-Range, Initial Balance
+      ReferenceLevelDetector.cs   PDH/PDL/PDC, PWH/PWL
+    SweepTracker.cs           Zustandsautomat je Pool
+    OrderflowScorer.cs        Delta-Divergenz, Volumen-Spike, Absorption, Imbalances
+    SweepEvent.cs             Ergebnis-Record mit allen Metriken
+  Rendering/
+    PoolLineRenderer.cs
+    SweepRenderer.cs
+  StopHuntIndicator.cs        ATAS-Einstiegspunkt: Settings, OnCalculate, OnRender
+tests/StopHunt.Tests/         xUnit gegen Core/, synthetische Bars
+```
+
+**Datenfluss pro Bar:** Detektoren melden Pools an die Registry → SweepTracker prüft jeden aktiven
+Pool gegen High/Low und den laufenden Zustand → bei `Confirmed` berechnet der OrderflowScorer aus
+den Footprint-Daten den Score → fertiges `SweepEvent` in die Event-Liste → Renderer zeichnen daraus.
+
+Abhängigkeiten laufen strikt in eine Richtung: Detektoren kennen die Registry nicht, die Registry
+kennt den Tracker nicht, die Renderer kennen nur fertige Events.
+
+### Settings-Gruppen
+
+`Module` · `Pools` · `Sessions` · `Sweep` · `Score` · `Darstellung`
+
+### Konventionen
+
+- Indikator-Klasse erbt von `ATAS.Indicators.Indicator`, Rendering über
   `OnRender(RenderContext, DrawingLayouts)`.
-- Berechnung ist bar-basiert (`OnCalculate(int bar, decimal value)`); Tick-/Trade-Daten über
-  `OnNewTrade` bzw. `MarketDepth`-Callbacks, sofern aktiviert.
-- Kein State über `static` — ATAS instanziiert Indikatoren pro Chart mehrfach.
+- Berechnung bar-basiert (`OnCalculate(int bar, decimal value)`).
+- **Kein `static` State** — ATAS instanziiert Indikatoren pro Chart mehrfach.
+
+### Tests
+
+xUnit gegen `Core/`, mit einem Bar-Builder für synthetische Candles inklusive Footprint-Daten.
+Abgedeckt: Equal-High-Erkennung, Pool-Merging, die drei Automaten-Übergänge, Fenster- und
+Puffer-Grenzfälle, Score-Berechnung. Läuft ohne ATAS und ohne Chart.
