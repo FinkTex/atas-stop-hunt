@@ -3639,4 +3639,642 @@ needs strictly more elapsed time than the window."
 
 ---
 
-**Der Plan wird in Teilen geschrieben.** Tasks 11–16 folgen im nächsten Schritt.
+### Task 11: `OrderflowScorer`
+
+Die Footprint-Auswertung. Alle Metriken werden über die Bars von `ArmBarIndex` bis `ConfirmBarIndex` berechnet, und darin nur über die Preis-Level **jenseits** des Pool-Levels.
+
+**Eine bewusste Abweichung von der Spec-Formel.** Die Spec definiert `VolumeRatio` als „Gesamtvolumen der Fenster-Bars ÷ SMA(Volumen)". Das vergleicht eine Summe mit einem Durchschnitt: Ein Sweep über sechs Bars bekäme allein durch seine Dauer den sechsfachen Wert eines Sweeps über eine Bar, bei identischer Aktivität. Der Plan implementiert stattdessen **Durchschnittsvolumen pro Fenster-Bar ÷ SMA**. Damit misst die Kennzahl, was sie messen soll — Aktivität gegenüber der Norm, nicht Dauer.
+
+**Files:**
+- Create: `src/StopHunt.Core/OrderflowMetrics.cs`
+- Create: `src/StopHunt.Core/OrderflowScorer.cs`
+- Create: `tests/StopHunt.Core.Tests/OrderflowScorerTests.cs`
+- Modify: `docs/superpowers/specs/2026-08-01-stop-hunt-indicator-design.md` (VolumeRatio-Formel korrigieren)
+
+**Interfaces:**
+- Consumes: `Bar`, `PriceLevel`, `SweepGeometry`, `PoolSide`, `StopHuntSettings`
+- Produces:
+  - `OrderflowMetrics(decimal TrappedVolume, decimal SweepDelta, double AbsorptionRatio, double VolumeRatio, int FailedImbalanceCount)`
+  - `OrderflowScorer(StopHuntSettings settings)` mit `OrderflowMetrics ComputeMetrics(IReadOnlyList<Bar> bars, SweepGeometry geometry)` und `double ComputeScore(OrderflowMetrics metrics, SweepGeometry geometry)`
+
+- [ ] **Step 1: Spec-Formel korrigieren**
+
+In `docs/superpowers/specs/2026-08-01-stop-hunt-indicator-design.md`, Abschnitt 7.3, die `VolumeRatio`-Zeile ersetzen durch:
+
+```
+| `VolumeRatio` | Durchschnittsvolumen pro Bar im Fenster ÷ SMA(Volumen, `VolumeAvgPeriod`) der Bars vor dem Durchstich | Volumen-Spike |
+```
+
+Und darunter ergänzen:
+
+```
+Bewusst der Durchschnitt pro Bar, nicht die Summe: sonst würde ein länger dauernder Sweep
+allein durch seine Dauer wie ein Volumen-Spike aussehen.
+```
+
+- [ ] **Step 2: Failing tests schreiben**
+
+`tests/StopHunt.Core.Tests/OrderflowScorerTests.cs`:
+
+```csharp
+using StopHunt.Core;
+using Xunit;
+
+namespace StopHunt.Core.Tests;
+
+public class OrderflowScorerTests
+{
+    private const decimal Level = 20000m;
+
+    private static LiquidityPool Pool(PoolSide side = PoolSide.BuySide) => new()
+    {
+        Id = 1,
+        Side = side,
+        Price = Level,
+        Type = PoolType.EqualHighLow,
+        CreatedBarIndex = 0,
+        CreatedTimeUtc = new DateTime(2026, 1, 5, 0, 0, 0, DateTimeKind.Utc)
+    };
+
+    private static SweepGeometry Geometry(
+        int armBar = 1,
+        int confirmBar = 1,
+        decimal extreme = Level + 1m,
+        PoolSide side = PoolSide.BuySide,
+        double seconds = 60d,
+        double speed = 0.5d)
+    {
+        var start = new DateTime(2026, 1, 5, 0, 0, 0, DateTimeKind.Utc);
+        return new SweepGeometry(
+            Pool(side), side, armBar, confirmBar,
+            start.AddMinutes(armBar), start.AddMinutes(confirmBar + 1),
+            extreme, PenetrationTicks: 4m, SecondsBeyond: seconds, ReclaimSpeedTicksPerSec: speed);
+    }
+
+    /// <summary>Bar 0 is padding for the volume average; bar 1 carries the sweep footprint.</summary>
+    private static IReadOnlyList<Bar> BarsWithSweepLevels(
+        params (decimal Price, decimal Bid, decimal Ask)[] cells)
+        => BarBuilder.Create()
+            .Bar(Level, Level - 5m, volume: 100m)
+            .Bar(Level + 2m, Level - 2m)
+            .WithLevels(cells)
+            .Build();
+
+    // ---- Trapped volume and delta ----
+
+    [Fact]
+    public void TrappedVolumeCountsOnlyLevelsBeyondThePool()
+    {
+        var bars = BarsWithSweepLevels(
+            (Level - 0.25m, 50m, 50m),     // below the level, not trapped
+            (Level, 10m, 10m),             // at the level, not beyond
+            (Level + 0.25m, 20m, 30m),
+            (Level + 0.50m, 5m, 15m));
+
+        var metrics = new OrderflowScorer(new StopHuntSettings())
+            .ComputeMetrics(bars, Geometry());
+
+        Assert.Equal(70m, metrics.TrappedVolume);   // 50 + 20
+    }
+
+    [Fact]
+    public void SweepDeltaSumsAggressionBeyondTheLevel()
+    {
+        var bars = BarsWithSweepLevels(
+            (Level + 0.25m, 20m, 30m),     // delta +10
+            (Level + 0.50m, 5m, 15m));     // delta +10
+
+        var metrics = new OrderflowScorer(new StopHuntSettings())
+            .ComputeMetrics(bars, Geometry());
+
+        Assert.Equal(20m, metrics.SweepDelta);
+    }
+
+    [Fact]
+    public void SellSideCountsLevelsBelowThePool()
+    {
+        var bars = BarBuilder.Create()
+            .Bar(Level + 5m, Level, volume: 100m)
+            .Bar(Level + 2m, Level - 2m)
+            .WithLevels((Level - 0.50m, 30m, 10m), (Level, 5m, 5m), (Level + 0.25m, 9m, 9m))
+            .Build();
+
+        var metrics = new OrderflowScorer(new StopHuntSettings())
+            .ComputeMetrics(bars, Geometry(side: PoolSide.SellSide, extreme: Level - 0.50m));
+
+        Assert.Equal(40m, metrics.TrappedVolume);
+        Assert.Equal(-20m, metrics.SweepDelta);
+    }
+
+    [Fact]
+    public void MetricsAggregateAcrossEveryBarInTheWindow()
+    {
+        var bars = BarBuilder.Create()
+            .Bar(Level, Level - 5m, volume: 100m)
+            .Bar(Level + 2m, Level - 2m).WithLevels((Level + 0.25m, 10m, 10m))
+            .Bar(Level + 2m, Level - 2m).WithLevels((Level + 0.25m, 10m, 10m))
+            .Build();
+
+        var metrics = new OrderflowScorer(new StopHuntSettings())
+            .ComputeMetrics(bars, Geometry(armBar: 1, confirmBar: 2));
+
+        Assert.Equal(40m, metrics.TrappedVolume);
+    }
+
+    // ---- Absorption ----
+
+    [Fact]
+    public void AbsorptionRatioComparesTheExtremeCellToItsNeighbours()
+    {
+        // Extreme cell 300 against three neighbours averaging 100 -> ratio 3.
+        var bars = BarsWithSweepLevels(
+            (Level + 0.25m, 50m, 50m),
+            (Level + 0.50m, 50m, 50m),
+            (Level + 0.75m, 50m, 50m),
+            (Level + 1.00m, 150m, 150m));
+
+        var metrics = new OrderflowScorer(new StopHuntSettings())
+            .ComputeMetrics(bars, Geometry(extreme: Level + 1.00m));
+
+        Assert.Equal(3d, metrics.AbsorptionRatio, precision: 6);
+    }
+
+    [Fact]
+    public void AbsorptionIsNeutralWhenThereAreNoNeighbourCells()
+    {
+        var bars = BarsWithSweepLevels((Level + 0.25m, 100m, 100m));
+
+        var metrics = new OrderflowScorer(new StopHuntSettings())
+            .ComputeMetrics(bars, Geometry(extreme: Level + 0.25m));
+
+        Assert.Equal(1d, metrics.AbsorptionRatio);
+    }
+
+    // ---- Failed imbalances ----
+
+    [Fact]
+    public void CountsStackedBuyImbalancesAboveTheLevel()
+    {
+        // Ask at price p against bid at p-1: 90 vs 10 and 90 vs 10 are both 3x or better.
+        var bars = BarsWithSweepLevels(
+            (Level, 10m, 10m),
+            (Level + 0.25m, 10m, 90m),
+            (Level + 0.50m, 10m, 90m));
+
+        var metrics = new OrderflowScorer(new StopHuntSettings())
+            .ComputeMetrics(bars, Geometry(extreme: Level + 0.50m));
+
+        Assert.Equal(2, metrics.FailedImbalanceCount);
+    }
+
+    [Fact]
+    public void BalancedFootprintProducesNoImbalances()
+    {
+        var bars = BarsWithSweepLevels(
+            (Level, 50m, 50m),
+            (Level + 0.25m, 50m, 50m),
+            (Level + 0.50m, 50m, 50m));
+
+        var metrics = new OrderflowScorer(new StopHuntSettings())
+            .ComputeMetrics(bars, Geometry(extreme: Level + 0.50m));
+
+        Assert.Equal(0, metrics.FailedImbalanceCount);
+    }
+
+    // ---- Volume ratio ----
+
+    [Fact]
+    public void VolumeRatioComparesPerBarVolumeAgainstThePrecedingAverage()
+    {
+        var bars = BarBuilder.Create()
+            .Flat(0, 0m, 0m)
+            .Bar(Level, Level - 5m, volume: 100m)
+            .Bar(Level, Level - 5m, volume: 100m)
+            .Bar(Level + 2m, Level - 2m).WithLevels((Level + 0.25m, 125m, 125m))
+            .Build();
+
+        var metrics = new OrderflowScorer(new StopHuntSettings())
+            .ComputeMetrics(bars, Geometry(armBar: 2, confirmBar: 2));
+
+        Assert.Equal(2.5d, metrics.VolumeRatio, precision: 6);
+    }
+
+    [Fact]
+    public void VolumeRatioIsNeutralWhenThereIsNoHistory()
+    {
+        var bars = BarBuilder.Create()
+            .Bar(Level + 2m, Level - 2m).WithLevels((Level + 0.25m, 50m, 50m))
+            .Build();
+
+        var metrics = new OrderflowScorer(new StopHuntSettings())
+            .ComputeMetrics(bars, Geometry(armBar: 0, confirmBar: 0));
+
+        Assert.Equal(1d, metrics.VolumeRatio);
+    }
+
+    [Fact]
+    public void ALongerSweepIsNotTreatedAsAVolumeSpikeForItsLengthAlone()
+    {
+        // Two bars at exactly the average rate must still score a ratio of 1.
+        var bars = BarBuilder.Create()
+            .Bar(Level, Level - 5m, volume: 100m)
+            .Bar(Level, Level - 5m, volume: 100m)
+            .Bar(Level + 2m, Level - 2m).WithLevels((Level + 0.25m, 50m, 50m))
+            .Bar(Level + 2m, Level - 2m).WithLevels((Level + 0.25m, 50m, 50m))
+            .Build();
+
+        var metrics = new OrderflowScorer(new StopHuntSettings())
+            .ComputeMetrics(bars, Geometry(armBar: 2, confirmBar: 3));
+
+        Assert.Equal(1d, metrics.VolumeRatio, precision: 6);
+    }
+
+    // ---- Score ----
+
+    [Fact]
+    public void ScoreIsZeroWhenNothingConfirms()
+    {
+        var scorer = new OrderflowScorer(new StopHuntSettings());
+        var metrics = new OrderflowMetrics(0m, 0m, AbsorptionRatio: 1d, VolumeRatio: 1d, 0);
+
+        Assert.Equal(0d, scorer.ComputeScore(metrics, Geometry(speed: 0d)));
+    }
+
+    [Fact]
+    public void ScoreIsTenWhenEveryComponentSaturates()
+    {
+        var settings = new StopHuntSettings();
+        var scorer = new OrderflowScorer(settings);
+        var metrics = new OrderflowMetrics(
+            TrappedVolume: 1000m,
+            SweepDelta: 1000m,
+            AbsorptionRatio: 10d,
+            VolumeRatio: 10d,
+            FailedImbalanceCount: 10);
+
+        Assert.Equal(10d, scorer.ComputeScore(metrics, Geometry(speed: 100d)), precision: 6);
+    }
+
+    [Fact]
+    public void OnlyDeltaInTheDirectionOfTheTrapCounts()
+    {
+        // Buy-side sweep: aggressive buying into the high is the signal that those buyers
+        // were the stops. Aggressive selling up there means something else happened.
+        var scorer = new OrderflowScorer(new StopHuntSettings());
+        var trapped = new OrderflowMetrics(100m, SweepDelta: 100m, 1d, 1d, 0);
+        var inverted = new OrderflowMetrics(100m, SweepDelta: -100m, 1d, 1d, 0);
+
+        Assert.True(scorer.ComputeScore(trapped, Geometry(speed: 0d)) > 0d);
+        Assert.Equal(0d, scorer.ComputeScore(inverted, Geometry(speed: 0d)));
+    }
+
+    [Fact]
+    public void SellSideDeltaDivergenceUsesTheOppositeSign()
+    {
+        var scorer = new OrderflowScorer(new StopHuntSettings());
+        var metrics = new OrderflowMetrics(100m, SweepDelta: -100m, 1d, 1d, 0);
+
+        Assert.True(scorer.ComputeScore(metrics, Geometry(side: PoolSide.SellSide, speed: 0d)) > 0d);
+    }
+
+    [Fact]
+    public void ScoreStaysOnTheZeroToTenScaleWhenWeightsAreEdited()
+    {
+        // The user is expected to retune these against live charts, so the scale must
+        // survive weights that do not sum to one.
+        var settings = new StopHuntSettings
+        {
+            WeightDeltaDivergence = 3.0,
+            WeightAbsorption = 3.0,
+            WeightVolumeSpike = 3.0,
+            WeightFailedImbalances = 3.0,
+            WeightReclaimSpeed = 3.0
+        };
+        var metrics = new OrderflowMetrics(1000m, 1000m, 10d, 10d, 10);
+
+        Assert.Equal(10d, new OrderflowScorer(settings).ComputeScore(metrics, Geometry(speed: 100d)),
+                     precision: 6);
+    }
+
+    [Fact]
+    public void ScoreIsZeroWhenAllWeightsAreZero()
+    {
+        var settings = new StopHuntSettings
+        {
+            WeightDeltaDivergence = 0, WeightAbsorption = 0, WeightVolumeSpike = 0,
+            WeightFailedImbalances = 0, WeightReclaimSpeed = 0
+        };
+        var metrics = new OrderflowMetrics(1000m, 1000m, 10d, 10d, 10);
+
+        Assert.Equal(0d, new OrderflowScorer(settings).ComputeScore(metrics, Geometry(speed: 100d)));
+    }
+
+    // ---- Degradation ----
+
+    [Fact]
+    public void BarsWithoutFootprintYieldZeroedOrderflowMetrics()
+    {
+        var bars = BarBuilder.Create().Bar(Level, Level - 5m).Bar(Level + 2m, Level - 2m).Build();
+
+        var metrics = new OrderflowScorer(new StopHuntSettings())
+            .ComputeMetrics(bars, Geometry());
+
+        Assert.Equal(0m, metrics.TrappedVolume);
+        Assert.Equal(0m, metrics.SweepDelta);
+        Assert.Equal(1d, metrics.AbsorptionRatio);
+        Assert.Equal(0, metrics.FailedImbalanceCount);
+    }
+
+    [Fact]
+    public void ReclaimSpeedStillScoresWhenFootprintIsMissing()
+    {
+        // The geometry is sound even without footprint, so the event should not be
+        // silently graded as worthless.
+        var scorer = new OrderflowScorer(new StopHuntSettings());
+        var metrics = new OrderflowMetrics(0m, 0m, 1d, 1d, 0);
+
+        Assert.True(scorer.ComputeScore(metrics, Geometry(speed: 100d)) > 0d);
+    }
+
+    [Fact]
+    public void AnInstantReclaimScoresFullSpeed()
+    {
+        var scorer = new OrderflowScorer(new StopHuntSettings());
+        var metrics = new OrderflowMetrics(0m, 0m, 1d, 1d, 0);
+        var settings = new StopHuntSettings();
+
+        var score = scorer.ComputeScore(metrics, Geometry(seconds: 0d, speed: 0d));
+
+        Assert.Equal(10d * settings.WeightReclaimSpeed, score, precision: 6);
+    }
+}
+```
+
+- [ ] **Step 3: Tests laufen lassen, Fehlschlag bestätigen**
+
+Run: `dotnet test tests/StopHunt.Core.Tests --filter OrderflowScorerTests`
+Expected: FAIL — `OrderflowScorer` existiert nicht.
+
+- [ ] **Step 4: `OrderflowMetrics` schreiben**
+
+`src/StopHunt.Core/OrderflowMetrics.cs`:
+
+```csharp
+namespace StopHunt.Core;
+
+/// <summary>
+/// What the footprint says about a sweep. All values are measured over the bars from
+/// arming to confirmation, and within those only over the price levels beyond the pool.
+/// </summary>
+/// <param name="TrappedVolume">Contracts traded beyond the level — the number of traders
+/// now offside. The most legible figure in the whole indicator.</param>
+/// <param name="SweepDelta">Aggressive buying minus aggressive selling beyond the level.</param>
+/// <param name="AbsorptionRatio">Volume in the extreme cell against its neighbours. High
+/// values are the fingerprint of a passive bot refilling the level.</param>
+/// <param name="VolumeRatio">Per-bar volume in the window against the preceding average.</param>
+/// <param name="FailedImbalanceCount">Stacked diagonal imbalances that did not carry.</param>
+public sealed record OrderflowMetrics(
+    decimal TrappedVolume,
+    decimal SweepDelta,
+    double AbsorptionRatio,
+    double VolumeRatio,
+    int FailedImbalanceCount)
+{
+    public static OrderflowMetrics Empty { get; } = new(0m, 0m, 1d, 1d, 0);
+}
+```
+
+- [ ] **Step 5: `OrderflowScorer` schreiben**
+
+`src/StopHunt.Core/OrderflowScorer.cs`:
+
+```csharp
+namespace StopHunt.Core;
+
+/// <summary>
+/// Grades a confirmed sweep from its footprint. The score never decides whether an event
+/// exists — the geometry does that. It only decides how loudly the event is drawn.
+/// </summary>
+public sealed class OrderflowScorer
+{
+    private readonly StopHuntSettings _settings;
+
+    public OrderflowScorer(StopHuntSettings settings)
+        => _settings = settings ?? throw new ArgumentNullException(nameof(settings));
+
+    public OrderflowMetrics ComputeMetrics(IReadOnlyList<Bar> bars, SweepGeometry geometry)
+    {
+        ArgumentNullException.ThrowIfNull(bars);
+        ArgumentNullException.ThrowIfNull(geometry);
+
+        var window = WindowBars(bars, geometry);
+        if (window.Count == 0)
+            return OrderflowMetrics.Empty;
+
+        var aggregated = AggregateLevels(window);
+        var beyond = LevelsBeyondPool(aggregated, geometry);
+
+        return new OrderflowMetrics(
+            TrappedVolume: beyond.Sum(l => l.Volume),
+            SweepDelta: beyond.Sum(l => l.Delta),
+            AbsorptionRatio: Absorption(beyond, geometry.Side),
+            VolumeRatio: VolumeRatio(bars, geometry, window),
+            FailedImbalanceCount: CountFailedImbalances(aggregated, beyond, geometry.Side));
+    }
+
+    public double ComputeScore(OrderflowMetrics metrics, SweepGeometry geometry)
+    {
+        ArgumentNullException.ThrowIfNull(metrics);
+        ArgumentNullException.ThrowIfNull(geometry);
+
+        var weightSum = _settings.WeightDeltaDivergence + _settings.WeightAbsorption
+                      + _settings.WeightVolumeSpike + _settings.WeightFailedImbalances
+                      + _settings.WeightReclaimSpeed;
+
+        if (weightSum <= 0d)
+            return 0d;
+
+        var weighted = _settings.WeightDeltaDivergence * DeltaDivergence(metrics, geometry.Side)
+                     + _settings.WeightAbsorption * Normalise(metrics.AbsorptionRatio, _settings.AbsorptionRefRatio)
+                     + _settings.WeightVolumeSpike * Normalise(metrics.VolumeRatio, _settings.VolumeSpikeRefRatio)
+                     + _settings.WeightFailedImbalances * Ratio(metrics.FailedImbalanceCount, _settings.FailedImbalanceRef)
+                     + _settings.WeightReclaimSpeed * ReclaimSpeed(geometry);
+
+        // Divided by the weight sum so the 0-10 scale survives user-edited weights.
+        return 10d * weighted / weightSum;
+    }
+
+    // ---- Metric helpers ----
+
+    private static List<Bar> WindowBars(IReadOnlyList<Bar> bars, SweepGeometry geometry)
+    {
+        var from = Math.Max(0, geometry.ArmBarIndex);
+        var to = Math.Min(bars.Count - 1, geometry.ConfirmBarIndex);
+
+        return from > to ? [] : Enumerable.Range(from, to - from + 1).Select(i => bars[i]).ToList();
+    }
+
+    /// <summary>Collapses the window's footprints into one price map, so a sweep spanning
+    /// several bars is judged on its combined activity at each price.</summary>
+    private static List<PriceLevel> AggregateLevels(IReadOnlyList<Bar> window)
+    {
+        var byPrice = new SortedDictionary<decimal, (decimal Bid, decimal Ask)>();
+
+        foreach (var level in window.SelectMany(b => b.Levels))
+        {
+            byPrice.TryGetValue(level.Price, out var acc);
+            byPrice[level.Price] = (acc.Bid + level.BidVolume, acc.Ask + level.AskVolume);
+        }
+
+        return byPrice.Select(kv => new PriceLevel(kv.Key, kv.Value.Bid, kv.Value.Ask)).ToList();
+    }
+
+    private static List<PriceLevel> LevelsBeyondPool(
+        IReadOnlyList<PriceLevel> aggregated, SweepGeometry geometry)
+    {
+        var poolPrice = geometry.Pool.Price;
+
+        return geometry.Side == PoolSide.BuySide
+            ? aggregated.Where(l => l.Price > poolPrice).ToList()
+            : aggregated.Where(l => l.Price < poolPrice).ToList();
+    }
+
+    /// <summary>Extreme cell against the cells between it and the pool level. A bot refilling
+    /// the level leaves an outsized cell right at the extreme with no price progress.</summary>
+    private double Absorption(IReadOnlyList<PriceLevel> beyond, PoolSide side)
+    {
+        if (beyond.Count == 0)
+            return 1d;
+
+        // Ordered outward: the extreme first, then the cells retreating toward the pool.
+        var outward = side == PoolSide.BuySide
+            ? beyond.OrderByDescending(l => l.Price).ToList()
+            : beyond.OrderBy(l => l.Price).ToList();
+
+        var neighbours = outward.Skip(1).Take(_settings.AbsorptionNeighbourCells).ToList();
+        if (neighbours.Count == 0)
+            return 1d;
+
+        var neighbourAverage = neighbours.Average(l => (double)l.Volume);
+
+        return neighbourAverage <= 0d ? 1d : (double)outward[0].Volume / neighbourAverage;
+    }
+
+    /// <summary>Per-bar volume in the window against the average of the bars before it.
+    /// Per-bar rather than total, so a slow sweep is not mistaken for a busy one.</summary>
+    private double VolumeRatio(IReadOnlyList<Bar> bars, SweepGeometry geometry, IReadOnlyList<Bar> window)
+    {
+        var historyEnd = Math.Max(0, geometry.ArmBarIndex);
+        var historyStart = Math.Max(0, historyEnd - _settings.VolumeAvgPeriod);
+        var count = historyEnd - historyStart;
+
+        if (count <= 0)
+            return 1d;
+
+        var average = Enumerable.Range(historyStart, count).Average(i => (double)bars[i].Volume);
+        if (average <= 0d)
+            return 1d;
+
+        var windowPerBar = window.Average(b => (double)b.Volume);
+        return windowPerBar / average;
+    }
+
+    /// <summary>Diagonal imbalances beyond the level. Buy side compares ask at a price to
+    /// bid one tick below; sell side mirrors it.</summary>
+    private int CountFailedImbalances(
+        IReadOnlyList<PriceLevel> aggregated, IReadOnlyList<PriceLevel> beyond, PoolSide side)
+    {
+        if (beyond.Count == 0)
+            return 0;
+
+        var beyondPrices = beyond.Select(l => l.Price).ToHashSet();
+        var count = 0;
+
+        for (var i = 0; i < aggregated.Count; i++)
+        {
+            if (!beyondPrices.Contains(aggregated[i].Price))
+                continue;
+
+            if (side == PoolSide.BuySide)
+            {
+                if (i == 0) continue;
+                if (aggregated[i].AskVolume >= (decimal)_settings.ImbalanceRatio * aggregated[i - 1].BidVolume
+                    && aggregated[i].AskVolume > 0m)
+                    count++;
+            }
+            else
+            {
+                if (i == aggregated.Count - 1) continue;
+                if (aggregated[i].BidVolume >= (decimal)_settings.ImbalanceRatio * aggregated[i + 1].AskVolume
+                    && aggregated[i].BidVolume > 0m)
+                    count++;
+            }
+        }
+
+        return count;
+    }
+
+    // ---- Score components, each 0-1 ----
+
+    /// <summary>Only aggression in the trapping direction counts. On a buy-side sweep the
+    /// aggressive buyers into the high were the stops; aggressive sellers up there mean
+    /// something else was happening.</summary>
+    private double DeltaDivergence(OrderflowMetrics metrics, PoolSide side)
+    {
+        if (metrics.TrappedVolume <= 0m)
+            return 0d;
+
+        var directional = side == PoolSide.BuySide ? (double)metrics.SweepDelta : -(double)metrics.SweepDelta;
+        if (directional <= 0d)
+            return 0d;
+
+        var reference = (double)metrics.TrappedVolume * _settings.DeltaRefRatio;
+        return reference <= 0d ? 0d : Math.Clamp(directional / reference, 0d, 1d);
+    }
+
+    private double ReclaimSpeed(SweepGeometry geometry)
+    {
+        // Penetration and reclaim in the same instant is as decisive as a reclaim gets.
+        if (geometry.SecondsBeyond <= 0d)
+            return 1d;
+
+        return _settings.ReclaimSpeedRef <= 0d
+            ? 0d
+            : Math.Clamp(geometry.ReclaimSpeedTicksPerSec / _settings.ReclaimSpeedRef, 0d, 1d);
+    }
+
+    /// <summary>Maps a ratio where 1.0 means "no different from normal" onto 0-1.</summary>
+    private static double Normalise(double value, double reference)
+        => reference <= 1d ? 0d : Math.Clamp((value - 1d) / (reference - 1d), 0d, 1d);
+
+    private static double Ratio(int value, int reference)
+        => reference <= 0 ? 0d : Math.Clamp((double)value / reference, 0d, 1d);
+}
+```
+
+- [ ] **Step 6: Tests laufen lassen und grün bestätigen**
+
+Run: `dotnet test tests/StopHunt.Core.Tests --filter OrderflowScorerTests`
+Expected: PASS, 20 Tests.
+
+- [ ] **Step 7: Commit**
+
+```bash
+git add -A
+git commit -m "Add orderflow scorer
+
+Delta divergence only counts aggression in the trapping direction: on a buy-side
+sweep the aggressive buyers into the high were the stops, so aggressive selling
+up there is not the same signal and scores zero.
+
+Volume ratio measures per-bar volume rather than the window total, correcting the
+spec formula - comparing a multi-bar sum to a per-bar average would make a slow
+sweep look like a volume spike purely for lasting longer. Spec updated to match.
+
+The score is divided by the sum of the weights so the 0-10 scale survives the
+retuning the weights are expected to get."
+```
+
+---
+
+**Der Plan wird in Teilen geschrieben.** Tasks 12–16 folgen im nächsten Schritt.
