@@ -1596,4 +1596,709 @@ place instead of creating a duplicate line."
 
 ---
 
-**Der Plan wird in Teilen geschrieben.** Tasks 6–16 folgen im nächsten Schritt.
+### Task 6: `PoolRegistry`
+
+Hält die aktiven Pools und pflegt sie über die Zeit: Duplikate verschmelzen, Berührungen zählen, Prominenz fortschreiben, ausaltern, Stärke neu berechnen.
+
+**Files:**
+- Create: `src/StopHunt.Core/PoolRegistry.cs`
+- Create: `tests/StopHunt.Core.Tests/PoolRegistryTests.cs`
+
+**Interfaces:**
+- Consumes: `LiquidityPool`, `Bar`, `StopHuntSettings`, `PoolStrengthCalculator`
+- Produces:
+  - `PoolRegistry(StopHuntSettings settings)`
+  - `void Add(LiquidityPool pool)` — verschmilzt bei Bedarf statt hinzuzufügen
+  - `void OnBar(Bar bar, int barIndex)` — Berührungen, Prominenz, Ausaltern, Stärke
+  - `void MarkConsumed(LiquidityPool pool, int barIndex)` — vom `SweepTracker` gerufen
+  - `IReadOnlyList<LiquidityPool> ActivePools { get; }`
+  - `IReadOnlyList<LiquidityPool> AllPools { get; }` — inklusive verbrauchter, noch sichtbarer
+  - `void Reset()`
+
+- [ ] **Step 1: Failing tests schreiben**
+
+`tests/StopHunt.Core.Tests/PoolRegistryTests.cs`:
+
+```csharp
+using StopHunt.Core;
+using Xunit;
+
+namespace StopHunt.Core.Tests;
+
+public class PoolRegistryTests
+{
+    private static LiquidityPool Pool(
+        decimal price,
+        PoolSide side = PoolSide.BuySide,
+        PoolType type = PoolType.SingleSwing,
+        int id = 1,
+        int createdBar = 0,
+        int touches = 1) => new()
+    {
+        Id = id,
+        Side = side,
+        Price = price,
+        Type = type,
+        CreatedBarIndex = createdBar,
+        CreatedTimeUtc = new DateTime(2026, 1, 5, 0, 0, 0, DateTimeKind.Utc),
+        TouchCount = touches
+    };
+
+    // ---- Merging ----
+
+    [Fact]
+    public void PoolsWithinMergeToleranceCollapseIntoOne()
+    {
+        // Merge tolerance 12 ticks x 0.25 = 3.00 points.
+        var registry = new PoolRegistry(new StopHuntSettings());
+
+        registry.Add(Pool(20000m, id: 1));
+        registry.Add(Pool(20002m, id: 2));
+
+        Assert.Single(registry.ActivePools);
+    }
+
+    [Fact]
+    public void PoolsOutsideMergeToleranceStaySeparate()
+    {
+        var registry = new PoolRegistry(new StopHuntSettings());
+
+        registry.Add(Pool(20000m, id: 1));
+        registry.Add(Pool(20010m, id: 2));
+
+        Assert.Equal(2, registry.ActivePools.Count);
+    }
+
+    [Fact]
+    public void PoolsOnOppositeSidesNeverMerge()
+    {
+        var registry = new PoolRegistry(new StopHuntSettings());
+
+        registry.Add(Pool(20000m, PoolSide.BuySide, id: 1));
+        registry.Add(Pool(20000m, PoolSide.SellSide, id: 2));
+
+        Assert.Equal(2, registry.ActivePools.Count);
+    }
+
+    [Fact]
+    public void MergedPoolKeepsTheOutermostPriceOnTheBuySide()
+    {
+        var registry = new PoolRegistry(new StopHuntSettings());
+
+        registry.Add(Pool(20000m, PoolSide.BuySide, id: 1));
+        registry.Add(Pool(20002m, PoolSide.BuySide, id: 2));
+
+        Assert.Equal(20002m, registry.ActivePools[0].Price);
+    }
+
+    [Fact]
+    public void MergedPoolKeepsTheOutermostPriceOnTheSellSide()
+    {
+        var registry = new PoolRegistry(new StopHuntSettings());
+
+        registry.Add(Pool(20000m, PoolSide.SellSide, id: 1));
+        registry.Add(Pool(19998m, PoolSide.SellSide, id: 2));
+
+        Assert.Equal(19998m, registry.ActivePools[0].Price);
+    }
+
+    [Fact]
+    public void MergedPoolAdoptsTheStrongerType()
+    {
+        var registry = new PoolRegistry(new StopHuntSettings());
+
+        registry.Add(Pool(20000m, type: PoolType.SingleSwing, id: 1));
+        registry.Add(Pool(20001m, type: PoolType.OvernightHighLow, id: 2));
+
+        Assert.Equal(PoolType.OvernightHighLow, registry.ActivePools[0].Type);
+    }
+
+    [Fact]
+    public void MergedPoolSumsTouchCounts()
+    {
+        var registry = new PoolRegistry(new StopHuntSettings());
+
+        registry.Add(Pool(20000m, id: 1, touches: 2));
+        registry.Add(Pool(20001m, id: 2, touches: 3));
+
+        Assert.Equal(5, registry.ActivePools[0].TouchCount);
+    }
+
+    [Fact]
+    public void MergeSurvivorIsTheOlderPool()
+    {
+        var registry = new PoolRegistry(new StopHuntSettings());
+
+        registry.Add(Pool(20000m, id: 1, createdBar: 50));
+        registry.Add(Pool(20001m, id: 2, createdBar: 10));
+
+        Assert.Equal(10, registry.ActivePools[0].CreatedBarIndex);
+    }
+
+    [Fact]
+    public void ConsumedPoolsDoNotAbsorbNewOnes()
+    {
+        // A fresh swing at a swept level is a new pool with its own touch history,
+        // not a revival of the one whose liquidity is already gone.
+        var registry = new PoolRegistry(new StopHuntSettings());
+        var old = Pool(20000m, id: 1);
+        registry.Add(old);
+        registry.MarkConsumed(old, barIndex: 5);
+
+        registry.Add(Pool(20001m, id: 2));
+
+        Assert.Single(registry.ActivePools);
+        Assert.Equal(2, registry.ActivePools[0].Id);
+        Assert.Equal(1, registry.ActivePools[0].TouchCount);
+    }
+
+    // ---- Touch counting ----
+
+    [Fact]
+    public void ApproachingAndLeavingALevelCountsAsOneTouch()
+    {
+        var settings = new StopHuntSettings();
+        var registry = new PoolRegistry(settings);
+        registry.Add(Pool(20000m, PoolSide.BuySide));
+
+        // Approach: high within tolerance (2.00) but below the level.
+        registry.OnBar(BarBuilder.Create().Bar(19999m, 19995m).Build()[0], 1);
+        // Depart: more than 2 x tolerance (4.00) away.
+        registry.OnBar(BarBuilder.Create().Bar(19990m, 19985m).Build()[0], 2);
+
+        Assert.Equal(2, registry.ActivePools[0].TouchCount);
+    }
+
+    [Fact]
+    public void SawingAtTheLevelDoesNotInflateTheTouchCount()
+    {
+        // The hysteresis exists precisely for this: without it, chop at the level
+        // would make every pool look heavily defended.
+        var registry = new PoolRegistry(new StopHuntSettings());
+        registry.Add(Pool(20000m, PoolSide.BuySide));
+
+        for (var i = 1; i <= 10; i++)
+            registry.OnBar(BarBuilder.Create().Bar(19999m, 19998m).Build()[0], i);
+
+        Assert.Equal(1, registry.ActivePools[0].TouchCount);
+    }
+
+    [Fact]
+    public void LeavingWithoutApproachingDoesNotCount()
+    {
+        var registry = new PoolRegistry(new StopHuntSettings());
+        registry.Add(Pool(20000m, PoolSide.BuySide));
+
+        registry.OnBar(BarBuilder.Create().Bar(19950m, 19940m).Build()[0], 1);
+
+        Assert.Equal(1, registry.ActivePools[0].TouchCount);
+    }
+
+    // ---- Prominence ----
+
+    [Fact]
+    public void ProminenceTracksHowFarPriceTravelledAwayFromABuySidePool()
+    {
+        var registry = new PoolRegistry(new StopHuntSettings());
+        registry.Add(Pool(20000m, PoolSide.BuySide));
+
+        registry.OnBar(BarBuilder.Create().Bar(19990m, 19980m).Build()[0], 1);
+
+        // 20000 - 19980 = 20.00 points = 80 ticks
+        Assert.Equal(80m, registry.ActivePools[0].MaxProminenceTicks);
+    }
+
+    [Fact]
+    public void ProminenceOnlyEverGrows()
+    {
+        var registry = new PoolRegistry(new StopHuntSettings());
+        registry.Add(Pool(20000m, PoolSide.BuySide));
+
+        registry.OnBar(BarBuilder.Create().Bar(19990m, 19980m).Build()[0], 1);
+        registry.OnBar(BarBuilder.Create().Bar(19999m, 19998m).Build()[0], 2);
+
+        Assert.Equal(80m, registry.ActivePools[0].MaxProminenceTicks);
+    }
+
+    [Fact]
+    public void ProminenceTracksUpwardTravelForASellSidePool()
+    {
+        var registry = new PoolRegistry(new StopHuntSettings());
+        registry.Add(Pool(20000m, PoolSide.SellSide));
+
+        registry.OnBar(BarBuilder.Create().Bar(20020m, 20010m).Build()[0], 1);
+
+        Assert.Equal(80m, registry.ActivePools[0].MaxProminenceTicks);
+    }
+
+    // ---- Ageing ----
+
+    [Fact]
+    public void PoolsOlderThanMaxPoolAgeAreRemoved()
+    {
+        var settings = new StopHuntSettings { MaxPoolAgeBars = 10 };
+        var registry = new PoolRegistry(settings);
+        registry.Add(Pool(20000m, createdBar: 0));
+
+        registry.OnBar(BarBuilder.Create().Bar(20000m, 19999m).Build()[0], 11);
+
+        Assert.Empty(registry.AllPools);
+    }
+
+    [Fact]
+    public void ConsumedPoolsStayVisibleForTheConfiguredNumberOfBars()
+    {
+        var settings = new StopHuntSettings { ConsumedPoolVisibleBars = 5 };
+        var registry = new PoolRegistry(settings);
+        var pool = Pool(20000m);
+        registry.Add(pool);
+        registry.MarkConsumed(pool, barIndex: 10);
+
+        registry.OnBar(BarBuilder.Create().Bar(20000m, 19999m).Build()[0], 14);
+        Assert.Single(registry.AllPools);
+        Assert.Empty(registry.ActivePools);
+
+        registry.OnBar(BarBuilder.Create().Bar(20000m, 19999m).Build()[0], 16);
+        Assert.Empty(registry.AllPools);
+    }
+
+    // ---- Strength ----
+
+    [Fact]
+    public void StrengthIsRefreshedEachBar()
+    {
+        var registry = new PoolRegistry(new StopHuntSettings());
+        registry.Add(Pool(20000m, type: PoolType.EqualHighLow));
+
+        Assert.Equal(0m, registry.ActivePools[0].Strength);
+
+        registry.OnBar(BarBuilder.Create().Bar(19900m, 19800m).Build()[0], 1);
+
+        Assert.True(registry.ActivePools[0].Strength > 0m);
+    }
+
+    [Fact]
+    public void ResetClearsEverything()
+    {
+        var registry = new PoolRegistry(new StopHuntSettings());
+        registry.Add(Pool(20000m));
+
+        registry.Reset();
+
+        Assert.Empty(registry.AllPools);
+    }
+}
+```
+
+- [ ] **Step 2: Tests laufen lassen, Fehlschlag bestätigen**
+
+Run: `dotnet test tests/StopHunt.Core.Tests --filter PoolRegistryTests`
+Expected: FAIL — `PoolRegistry` existiert nicht.
+
+- [ ] **Step 3: `PoolRegistry` schreiben**
+
+`src/StopHunt.Core/PoolRegistry.cs`:
+
+```csharp
+namespace StopHunt.Core;
+
+/// <summary>
+/// Owns the live set of liquidity pools: deduplicates them, counts rejected touches,
+/// tracks how far price has travelled away, ages them out and refreshes their strength.
+/// </summary>
+public sealed class PoolRegistry
+{
+    private readonly StopHuntSettings _settings;
+    private readonly List<LiquidityPool> _pools = [];
+
+    /// <summary>Pools price is currently sitting near, awaiting a departure to score the touch.
+    /// Kept out of LiquidityPool because it is bookkeeping, not pool identity.</summary>
+    private readonly HashSet<int> _pendingTouch = [];
+
+    public PoolRegistry(StopHuntSettings settings)
+        => _settings = settings ?? throw new ArgumentNullException(nameof(settings));
+
+    public IReadOnlyList<LiquidityPool> AllPools => _pools;
+
+    public IReadOnlyList<LiquidityPool> ActivePools => _pools.Where(p => p.IsActive).ToList();
+
+    public void Reset()
+    {
+        _pools.Clear();
+        _pendingTouch.Clear();
+    }
+
+    /// <summary>Adds a pool, or folds it into an existing one within merge tolerance.
+    /// Merging keeps the chart from filling with bundles of near-identical lines.</summary>
+    public void Add(LiquidityPool pool)
+    {
+        ArgumentNullException.ThrowIfNull(pool);
+
+        var tolerance = _settings.TicksToPrice(_settings.MergeToleranceTicks);
+
+        // Consumed pools are excluded: their liquidity is spent, so a fresh level at the
+        // same price is a new pool with its own touch history, not a revival.
+        var existing = _pools.FirstOrDefault(
+            p => p.IsActive && p.Side == pool.Side && Math.Abs(p.Price - pool.Price) <= tolerance);
+
+        if (existing is null)
+        {
+            _pools.Add(pool);
+            return;
+        }
+
+        var survivor = existing.CreatedBarIndex <= pool.CreatedBarIndex ? existing : pool;
+        var absorbed = ReferenceEquals(survivor, existing) ? pool : existing;
+
+        survivor.Price = survivor.Side == PoolSide.BuySide
+            ? Math.Max(existing.Price, pool.Price)
+            : Math.Min(existing.Price, pool.Price);
+
+        if (_settings.GetTypeWeight(absorbed.Type) > _settings.GetTypeWeight(survivor.Type))
+            survivor.Type = absorbed.Type;
+
+        survivor.TouchCount = existing.TouchCount + pool.TouchCount;
+        survivor.MaxProminenceTicks = Math.Max(existing.MaxProminenceTicks, pool.MaxProminenceTicks);
+
+        if (!ReferenceEquals(survivor, existing))
+        {
+            _pools.Remove(existing);
+            _pools.Add(survivor);
+        }
+    }
+
+    /// <summary>Called by SweepTracker the moment price trades through the level. The
+    /// liquidity is gone at that point regardless of whether a reclaim follows.</summary>
+    public void MarkConsumed(LiquidityPool pool, int barIndex)
+    {
+        ArgumentNullException.ThrowIfNull(pool);
+
+        pool.State = PoolState.Consumed;
+        pool.ConsumedBarIndex = barIndex;
+        _pendingTouch.Remove(pool.Id);
+    }
+
+    public void OnBar(Bar bar, int barIndex)
+    {
+        ArgumentNullException.ThrowIfNull(bar);
+
+        foreach (var pool in _pools.Where(p => p.IsActive))
+        {
+            UpdateTouches(pool, bar);
+            UpdateProminence(pool, bar);
+        }
+
+        RemoveStalePools(barIndex);
+
+        foreach (var pool in _pools)
+            pool.Strength = PoolStrengthCalculator.Calculate(pool, barIndex, _settings);
+    }
+
+    /// <summary>Two-phase so that chop at the level cannot inflate the count: price must
+    /// first come within tolerance, then leave by twice that distance, before it scores.</summary>
+    private void UpdateTouches(LiquidityPool pool, Bar bar)
+    {
+        var tolerance = _settings.TicksToPrice(_settings.EqualLevelToleranceTicks);
+        var distance = pool.Side == PoolSide.BuySide
+            ? pool.Price - bar.High
+            : bar.Low - pool.Price;
+
+        if (distance < 0m)
+            return;   // penetrated; SweepTracker owns this pool now
+
+        if (distance <= tolerance)
+        {
+            _pendingTouch.Add(pool.Id);
+            return;
+        }
+
+        if (distance > tolerance * 2m && _pendingTouch.Remove(pool.Id))
+            pool.TouchCount++;
+    }
+
+    private void UpdateProminence(LiquidityPool pool, Bar bar)
+    {
+        var travel = pool.Side == PoolSide.BuySide
+            ? pool.Price - bar.Low
+            : bar.High - pool.Price;
+
+        if (travel <= 0m)
+            return;
+
+        pool.MaxProminenceTicks = Math.Max(pool.MaxProminenceTicks, _settings.PriceToTicks(travel));
+    }
+
+    private void RemoveStalePools(int barIndex)
+    {
+        _pools.RemoveAll(p =>
+        {
+            if (p.State == PoolState.Consumed && p.ConsumedBarIndex >= 0)
+                return barIndex - p.ConsumedBarIndex > _settings.ConsumedPoolVisibleBars;
+
+            return _settings.MaxPoolAgeBars > 0
+                   && barIndex - p.CreatedBarIndex > _settings.MaxPoolAgeBars;
+        });
+    }
+}
+```
+
+- [ ] **Step 4: Tests laufen lassen und grün bestätigen**
+
+Run: `dotnet test tests/StopHunt.Core.Tests --filter PoolRegistryTests`
+Expected: PASS, 19 Tests.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add -A
+git commit -m "Add pool registry with merging, touch counting and ageing
+
+Touch counting is two-phase on purpose: price must come within tolerance and
+then leave by twice that distance before it scores. Without the hysteresis,
+chop at a level would make every pool look heavily defended.
+
+Consumed pools are excluded from merging, so a fresh swing at a swept level
+starts its own touch history rather than inheriting a spent one."
+```
+
+---
+
+### Task 7: `SessionClock`
+
+Die Zeitzonen- und Handelstag-Logik. Eigene Klasse, weil sie in Tasks 8 und 9 beide gebraucht wird und weil Sommerzeit-Fehler sonst an zwei Stellen entstehen.
+
+**Files:**
+- Create: `src/StopHunt.Core/SessionClock.cs`
+- Create: `tests/StopHunt.Core.Tests/SessionClockTests.cs`
+
+**Interfaces:**
+- Consumes: `StopHuntSettings`
+- Produces:
+  - `SessionClock(StopHuntSettings settings)`
+  - `DateTime ToExchangeTime(DateTime utc)`
+  - `DateOnly TradingDay(DateTime utc)` — der CME-Handelstag, der um 17:00 CT auf den nächsten Kalendertag springt
+  - `bool IsInOvernight(DateTime utc)`, `bool IsInRth(DateTime utc)`, `bool IsInInitialBalance(DateTime utc)`
+
+- [ ] **Step 1: Failing tests schreiben**
+
+`tests/StopHunt.Core.Tests/SessionClockTests.cs`:
+
+```csharp
+using StopHunt.Core;
+using Xunit;
+
+namespace StopHunt.Core.Tests;
+
+public class SessionClockTests
+{
+    private static readonly SessionClock Clock = new(new StopHuntSettings());
+
+    /// <summary>2026-01-15 is firmly inside CST (UTC-6), well away from any DST switch.</summary>
+    private static DateTime WinterUtc(int hour, int minute = 0)
+        => new(2026, 1, 15, hour, minute, 0, DateTimeKind.Utc);
+
+    /// <summary>2026-07-15 is firmly inside CDT (UTC-5).</summary>
+    private static DateTime SummerUtc(int hour, int minute = 0)
+        => new(2026, 7, 15, hour, minute, 0, DateTimeKind.Utc);
+
+    [Fact]
+    public void ConvertsUtcToCentralStandardTimeInWinter()
+    {
+        Assert.Equal(new DateTime(2026, 1, 15, 8, 30, 0), Clock.ToExchangeTime(WinterUtc(14, 30)));
+    }
+
+    [Fact]
+    public void ConvertsUtcToCentralDaylightTimeInSummer()
+    {
+        // The whole reason session times are configured in exchange time: the UTC offset
+        // of the RTH open moves, the exchange-time value does not.
+        Assert.Equal(new DateTime(2026, 7, 15, 8, 30, 0), Clock.ToExchangeTime(SummerUtc(13, 30)));
+    }
+
+    [Fact]
+    public void AppliesTheManualOffsetOnTopOfTheZoneConversion()
+    {
+        var clock = new SessionClock(new StopHuntSettings { SessionTimeZoneOffsetMinutes = 60 });
+
+        Assert.Equal(new DateTime(2026, 1, 15, 9, 30, 0), clock.ToExchangeTime(WinterUtc(14, 30)));
+    }
+
+    [Fact]
+    public void RthOpenIsInsideRth()
+    {
+        Assert.True(Clock.IsInRth(WinterUtc(14, 30)));   // 08:30 CT
+    }
+
+    [Fact]
+    public void RthCloseIsExclusive()
+    {
+        Assert.False(Clock.IsInRth(WinterUtc(21, 0)));   // 15:00 CT
+    }
+
+    [Fact]
+    public void MiddayIsInsideRthButNotInsideOvernight()
+    {
+        Assert.True(Clock.IsInRth(WinterUtc(18, 0)));    // 12:00 CT
+        Assert.False(Clock.IsInOvernight(WinterUtc(18, 0)));
+    }
+
+    [Fact]
+    public void OvernightSpansMidnight()
+    {
+        Assert.True(Clock.IsInOvernight(WinterUtc(23, 30)));           // 17:30 CT
+        Assert.True(Clock.IsInOvernight(WinterUtc(6, 0)));             // 00:00 CT
+        Assert.True(Clock.IsInOvernight(WinterUtc(14, 0)));            // 08:00 CT
+    }
+
+    [Fact]
+    public void OvernightEndsAtTheRthOpen()
+    {
+        Assert.False(Clock.IsInOvernight(WinterUtc(14, 30)));          // 08:30 CT
+    }
+
+    [Fact]
+    public void InitialBalanceCoversTheFirstHourOfRth()
+    {
+        Assert.True(Clock.IsInInitialBalance(WinterUtc(14, 30)));      // 08:30 CT
+        Assert.True(Clock.IsInInitialBalance(WinterUtc(15, 29)));      // 09:29 CT
+        Assert.False(Clock.IsInInitialBalance(WinterUtc(15, 30)));     // 09:30 CT
+    }
+
+    [Fact]
+    public void TradingDayMatchesTheCalendarDayDuringRth()
+    {
+        Assert.Equal(new DateOnly(2026, 1, 15), Clock.TradingDay(WinterUtc(18, 0)));  // 12:00 CT
+    }
+
+    [Fact]
+    public void TradingDayRollsForwardAtTheGlobexOpen()
+    {
+        // 17:00 CT on the 15th already belongs to the 16th's trading day.
+        Assert.Equal(new DateOnly(2026, 1, 16), Clock.TradingDay(WinterUtc(23, 0)));
+    }
+
+    [Fact]
+    public void TradingDayBeforeTheGlobexOpenStillBelongsToTheCurrentDay()
+    {
+        Assert.Equal(new DateOnly(2026, 1, 15), Clock.TradingDay(WinterUtc(22, 59)));  // 16:59 CT
+    }
+
+    [Fact]
+    public void EarlyMorningBelongsToTheSameTradingDayAsTheEveningBefore()
+    {
+        var evening = Clock.TradingDay(new DateTime(2026, 1, 15, 23, 30, 0, DateTimeKind.Utc));
+        var morning = Clock.TradingDay(new DateTime(2026, 1, 16, 8, 0, 0, DateTimeKind.Utc));
+
+        Assert.Equal(evening, morning);
+    }
+}
+```
+
+- [ ] **Step 2: Tests laufen lassen, Fehlschlag bestätigen**
+
+Run: `dotnet test tests/StopHunt.Core.Tests --filter SessionClockTests`
+Expected: FAIL — `SessionClock` existiert nicht.
+
+- [ ] **Step 3: `SessionClock` schreiben**
+
+`src/StopHunt.Core/SessionClock.cs`:
+
+```csharp
+namespace StopHunt.Core;
+
+/// <summary>
+/// Converts feed timestamps to exchange time and answers which session a bar belongs to.
+///
+/// Session boundaries are configured in exchange time rather than local time because
+/// US and EU daylight saving switch on different dates: for roughly three weeks each
+/// spring and autumn the RTH open moves by an hour when viewed from Europe, but stays
+/// put when viewed from Chicago.
+/// </summary>
+public sealed class SessionClock
+{
+    private readonly StopHuntSettings _settings;
+    private readonly TimeZoneInfo _exchangeZone;
+
+    public SessionClock(StopHuntSettings settings)
+    {
+        _settings = settings ?? throw new ArgumentNullException(nameof(settings));
+        _exchangeZone = ResolveCentralTime();
+    }
+
+    private static TimeZoneInfo ResolveCentralTime()
+    {
+        // .NET accepts IANA ids on Windows, but fall back to the Windows id so a machine
+        // without the ICU data still works rather than throwing at construction time.
+        try { return TimeZoneInfo.FindSystemTimeZoneById("America/Chicago"); }
+        catch (TimeZoneNotFoundException) { return TimeZoneInfo.FindSystemTimeZoneById("Central Standard Time"); }
+    }
+
+    public DateTime ToExchangeTime(DateTime utc)
+    {
+        var ct = TimeZoneInfo.ConvertTimeFromUtc(
+            DateTime.SpecifyKind(utc, DateTimeKind.Utc), _exchangeZone);
+
+        return ct.AddMinutes(_settings.SessionTimeZoneOffsetMinutes);
+    }
+
+    /// <summary>The CME trading day, which begins at the Globex open the previous evening.
+    /// A bar at 18:00 CT on Monday belongs to Tuesday's trading day.</summary>
+    public DateOnly TradingDay(DateTime utc)
+    {
+        var ct = ToExchangeTime(utc);
+        var date = DateOnly.FromDateTime(ct);
+
+        return ct.TimeOfDay >= _settings.OvernightStart ? date.AddDays(1) : date;
+    }
+
+    /// <summary>Globex open through the RTH open. Wraps midnight, so the comparison is a
+    /// union rather than a range.</summary>
+    public bool IsInOvernight(DateTime utc)
+    {
+        var time = ToExchangeTime(utc).TimeOfDay;
+        var start = _settings.OvernightStart;
+        var end = _settings.OvernightEnd;
+
+        return start > end
+            ? time >= start || time < end
+            : time >= start && time < end;
+    }
+
+    public bool IsInRth(DateTime utc)
+    {
+        var time = ToExchangeTime(utc).TimeOfDay;
+        return time >= _settings.RthStart && time < _settings.RthEnd;
+    }
+
+    public bool IsInInitialBalance(DateTime utc)
+    {
+        var time = ToExchangeTime(utc).TimeOfDay;
+        var end = _settings.RthStart.Add(TimeSpan.FromMinutes(_settings.InitialBalanceMinutes));
+
+        return time >= _settings.RthStart && time < end;
+    }
+}
+```
+
+- [ ] **Step 4: Tests laufen lassen und grün bestätigen**
+
+Run: `dotnet test tests/StopHunt.Core.Tests --filter SessionClockTests`
+Expected: PASS, 13 Tests.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add -A
+git commit -m "Add session clock for exchange-time boundaries
+
+Session windows are configured in exchange time, not local time: US and EU
+daylight saving switch on different dates, so for about three weeks each spring
+and autumn the RTH open moves when viewed from Europe but not from Chicago.
+
+TradingDay implements the CME convention where the day rolls at the Globex open,
+so an evening bar and the following morning share one trading day."
+```
+
+---
+
+**Der Plan wird in Teilen geschrieben.** Tasks 8–16 folgen im nächsten Schritt.
