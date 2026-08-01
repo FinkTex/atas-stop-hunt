@@ -98,9 +98,12 @@ public class PoolStrengthCalculatorTests
     }
 
     [Fact]
-    public void StrengthNeverGoesNegative()
+    public void LowerClampEnforcesMinimumOfZero()
     {
-        var settings = new StopHuntSettings { WeightSingleSwing = 0m };
+        // Drive raw genuinely negative through multiplication: negative type weight
+        // (unguarded degenerate setting) produces -5 × 1.0 × 0.85 × 0.90 = -3.825.
+        // The lower bound of Math.Clamp(..., 0m, 10m) is the only reason the result is 0.
+        var settings = new StopHuntSettings { WeightSingleSwing = -5m };
 
         var strength = PoolStrengthCalculator.Calculate(Pool(), 0, settings);
 
