@@ -3079,4 +3079,564 @@ so a data gap cannot plant a phantom pool at price 0."
 
 ---
 
-**Der Plan wird in Teilen geschrieben.** Tasks 10–16 folgen im nächsten Schritt.
+### Task 10: `SweepTracker`
+
+Der Zustandsautomat. Hier entstehen die klassischen Fehler — Off-by-one an den Schwellen und die Frage, wer gewinnt, wenn Reclaim und Ablauf in dieselbe Bar fallen. Die Tests decken beides explizit ab.
+
+Der Tracker liefert **nur Geometrie**. Der Orderflow-Score kommt in Task 11 dazu, zusammengesetzt wird in Task 12.
+
+**Files:**
+- Create: `src/StopHunt.Core/ArmedSweep.cs`
+- Create: `src/StopHunt.Core/SweepGeometry.cs`
+- Create: `src/StopHunt.Core/SweepTracker.cs`
+- Create: `tests/StopHunt.Core.Tests/SweepTrackerTests.cs`
+
+**Interfaces:**
+- Consumes: `LiquidityPool`, `Bar`, `PoolSide`, `SweepState`, `StopHuntSettings`
+- Produces:
+  - `ArmedSweep` — laufender Durchstich
+  - `SweepGeometry` — bestätigter Hunt, reine Geometrie
+  - `SweepTrackerResult(IReadOnlyList<LiquidityPool> NewlyArmed, IReadOnlyList<SweepGeometry> Confirmed, IReadOnlyList<ArmedSweep> Expired)`
+  - `SweepTracker(StopHuntSettings settings)` mit `SweepTrackerResult OnBar(IReadOnlyList<LiquidityPool> activePools, Bar bar)`, `IReadOnlyList<ArmedSweep> ArmedSweeps`, `void Reset()`
+
+- [ ] **Step 1: Failing tests schreiben**
+
+`tests/StopHunt.Core.Tests/SweepTrackerTests.cs`:
+
+```csharp
+using StopHunt.Core;
+using Xunit;
+
+namespace StopHunt.Core.Tests;
+
+public class SweepTrackerTests
+{
+    private const decimal Level = 20000m;
+
+    private static LiquidityPool Pool(PoolSide side = PoolSide.BuySide) => new()
+    {
+        Id = 1,
+        Side = side,
+        Price = Level,
+        Type = PoolType.EqualHighLow,
+        CreatedBarIndex = 0,
+        CreatedTimeUtc = new DateTime(2026, 1, 5, 0, 0, 0, DateTimeKind.Utc)
+    };
+
+    /// <summary>One-minute bars starting at a fixed time, so a 300 second window is
+    /// exactly five bars and the boundary cases are easy to line up.</summary>
+    private static Bar BarAt(int index, decimal high, decimal low)
+    {
+        var open = new DateTime(2026, 1, 5, 0, 0, 0, DateTimeKind.Utc).AddMinutes(index);
+        return new Bar(index, open, open.AddMinutes(1), (high + low) / 2m, high, low,
+                       (high + low) / 2m, 100m, []);
+    }
+
+    private static (SweepTracker Tracker, StopHuntSettings Settings) NewTracker(
+        StopHuntSettings? settings = null)
+    {
+        settings ??= new StopHuntSettings();
+        return (new SweepTracker(settings), settings);
+    }
+
+    // ---- Arming ----
+
+    [Fact]
+    public void ArmsWhenPenetrationReachesTheMinimumExactly()
+    {
+        // MinPenetrationTicks 2 x 0.25 = 0.50 above the level.
+        var (tracker, _) = NewTracker();
+        var pool = Pool();
+
+        var result = tracker.OnBar([pool], BarAt(1, Level + 0.50m, Level - 1m));
+
+        Assert.Single(result.NewlyArmed);
+        Assert.Single(tracker.ArmedSweeps);
+    }
+
+    [Fact]
+    public void DoesNotArmOneTickShortOfTheMinimum()
+    {
+        var (tracker, _) = NewTracker();
+
+        var result = tracker.OnBar([Pool()], BarAt(1, Level + 0.25m, Level - 1m));
+
+        Assert.Empty(result.NewlyArmed);
+        Assert.Empty(tracker.ArmedSweeps);
+    }
+
+    [Fact]
+    public void DoesNotArmOnATouchThatStopsAtTheLevel()
+    {
+        var (tracker, _) = NewTracker();
+
+        var result = tracker.OnBar([Pool()], BarAt(1, Level, Level - 5m));
+
+        Assert.Empty(result.NewlyArmed);
+    }
+
+    [Fact]
+    public void ArmsOnlyOncePerPool()
+    {
+        var (tracker, _) = NewTracker();
+        var pool = Pool();
+
+        tracker.OnBar([pool], BarAt(1, Level + 2m, Level - 1m));
+        var second = tracker.OnBar([pool], BarAt(2, Level + 3m, Level - 1m));
+
+        Assert.Empty(second.NewlyArmed);
+        Assert.Single(tracker.ArmedSweeps);
+    }
+
+    [Fact]
+    public void IgnoresPoolsThatAreAlreadyConsumed()
+    {
+        var (tracker, _) = NewTracker();
+        var pool = Pool();
+        pool.State = PoolState.Consumed;
+
+        var result = tracker.OnBar([pool], BarAt(1, Level + 5m, Level - 1m));
+
+        Assert.Empty(result.NewlyArmed);
+    }
+
+    // ---- Confirming ----
+
+    [Fact]
+    public void ConfirmsWhenReclaimReachesTheBufferExactly()
+    {
+        // ReclaimBufferTicks 10 x 0.25 = 2.50 below the level.
+        var (tracker, _) = NewTracker();
+        var pool = Pool();
+
+        tracker.OnBar([pool], BarAt(1, Level + 2m, Level + 1m));
+        var result = tracker.OnBar([pool], BarAt(2, Level + 1m, Level - 2.50m));
+
+        Assert.Single(result.Confirmed);
+        Assert.Empty(tracker.ArmedSweeps);
+    }
+
+    [Fact]
+    public void DoesNotConfirmOneTickShortOfTheBuffer()
+    {
+        // The buffer exists to filter chop right at the edge, so 'nearly back' is not back.
+        var (tracker, _) = NewTracker();
+        var pool = Pool();
+
+        tracker.OnBar([pool], BarAt(1, Level + 2m, Level + 1m));
+        var result = tracker.OnBar([pool], BarAt(2, Level + 1m, Level - 2.25m));
+
+        Assert.Empty(result.Confirmed);
+        Assert.Single(tracker.ArmedSweeps);
+    }
+
+    [Fact]
+    public void ArmAndReclaimInsideOneBarStillConfirms()
+    {
+        var (tracker, _) = NewTracker();
+
+        var result = tracker.OnBar([Pool()], BarAt(1, Level + 5m, Level - 5m));
+
+        Assert.Single(result.NewlyArmed);
+        Assert.Single(result.Confirmed);
+    }
+
+    // ---- Expiry ----
+
+    [Fact]
+    public void ExpiresOnceTheWindowIsExceeded()
+    {
+        // Window 300s. Armed at bar 1 (00:01), bar 6 closes at 00:07 = 360s later.
+        var (tracker, _) = NewTracker();
+        var pool = Pool();
+
+        tracker.OnBar([pool], BarAt(1, Level + 2m, Level + 1m));
+        for (var i = 2; i <= 5; i++) tracker.OnBar([pool], BarAt(i, Level + 2m, Level + 1m));
+
+        var result = tracker.OnBar([pool], BarAt(6, Level + 2m, Level + 1m));
+
+        Assert.Single(result.Expired);
+        Assert.Empty(tracker.ArmedSweeps);
+    }
+
+    [Fact]
+    public void SurvivesExactlyAtTheWindowBoundary()
+    {
+        // Armed at 00:01, bar 5 closes at 00:06 = exactly 300s. The check is strictly
+        // greater than, so this is still alive.
+        var (tracker, _) = NewTracker();
+        var pool = Pool();
+
+        tracker.OnBar([pool], BarAt(1, Level + 2m, Level + 1m));
+        for (var i = 2; i <= 4; i++) tracker.OnBar([pool], BarAt(i, Level + 2m, Level + 1m));
+
+        var result = tracker.OnBar([pool], BarAt(5, Level + 2m, Level + 1m));
+
+        Assert.Empty(result.Expired);
+        Assert.Single(tracker.ArmedSweeps);
+    }
+
+    [Fact]
+    public void ReclaimBeatsExpiryWhenBothLandOnTheSameBar()
+    {
+        // Deliberate precedence: if the market came back, it was a hunt, even if the
+        // bar that brought it back is also the one that runs out the clock.
+        var (tracker, _) = NewTracker();
+        var pool = Pool();
+
+        tracker.OnBar([pool], BarAt(1, Level + 2m, Level + 1m));
+        for (var i = 2; i <= 5; i++) tracker.OnBar([pool], BarAt(i, Level + 2m, Level + 1m));
+
+        var result = tracker.OnBar([pool], BarAt(6, Level + 2m, Level - 5m));
+
+        Assert.Single(result.Confirmed);
+        Assert.Empty(result.Expired);
+    }
+
+    [Fact]
+    public void MaxReturnBarsCapsTheWindowWhenSet()
+    {
+        var (tracker, _) = NewTracker(new StopHuntSettings { MaxReturnBars = 2 });
+        var pool = Pool();
+
+        tracker.OnBar([pool], BarAt(1, Level + 2m, Level + 1m));
+        tracker.OnBar([pool], BarAt(2, Level + 2m, Level + 1m));
+        var result = tracker.OnBar([pool], BarAt(4, Level + 2m, Level + 1m));
+
+        Assert.Single(result.Expired);
+    }
+
+    [Fact]
+    public void MaxReturnBarsIsIgnoredWhenZero()
+    {
+        var (tracker, _) = NewTracker();
+        var pool = Pool();
+
+        tracker.OnBar([pool], BarAt(1, Level + 2m, Level + 1m));
+        var result = tracker.OnBar([pool], BarAt(2, Level + 2m, Level + 1m));
+
+        Assert.Empty(result.Expired);
+    }
+
+    // ---- Metrics ----
+
+    [Fact]
+    public void TracksTheFurthestExtremeReached()
+    {
+        var (tracker, _) = NewTracker();
+        var pool = Pool();
+
+        tracker.OnBar([pool], BarAt(1, Level + 2m, Level + 1m));
+        tracker.OnBar([pool], BarAt(2, Level + 7m, Level + 1m));
+        tracker.OnBar([pool], BarAt(3, Level + 3m, Level + 1m));
+        var result = tracker.OnBar([pool], BarAt(4, Level + 1m, Level - 5m));
+
+        Assert.Equal(Level + 7m, result.Confirmed[0].ExtremePrice);
+    }
+
+    [Fact]
+    public void ReportsPenetrationInTicks()
+    {
+        var (tracker, _) = NewTracker();
+        var pool = Pool();
+
+        tracker.OnBar([pool], BarAt(1, Level + 5m, Level + 1m));
+        var result = tracker.OnBar([pool], BarAt(2, Level + 1m, Level - 5m));
+
+        Assert.Equal(20m, result.Confirmed[0].PenetrationTicks);   // 5.00 / 0.25
+    }
+
+    [Fact]
+    public void ReportsSecondsBeyondTheLevel()
+    {
+        var (tracker, _) = NewTracker();
+        var pool = Pool();
+
+        tracker.OnBar([pool], BarAt(1, Level + 5m, Level + 1m));   // opens 00:01
+        var result = tracker.OnBar([pool], BarAt(3, Level + 1m, Level - 5m));   // closes 00:04
+
+        Assert.Equal(180d, result.Confirmed[0].SecondsBeyond);
+    }
+
+    [Fact]
+    public void ReclaimSpeedIsPenetrationOverDuration()
+    {
+        var (tracker, _) = NewTracker();
+        var pool = Pool();
+
+        tracker.OnBar([pool], BarAt(1, Level + 5m, Level + 1m));
+        var result = tracker.OnBar([pool], BarAt(3, Level + 1m, Level - 5m));
+
+        Assert.Equal(20d / 180d, result.Confirmed[0].ReclaimSpeedTicksPerSec, precision: 6);
+    }
+
+    // ---- Sell side ----
+
+    [Fact]
+    public void MirrorsTheWholeCycleOnTheSellSide()
+    {
+        var (tracker, _) = NewTracker();
+        var pool = Pool(PoolSide.SellSide);
+
+        var armed = tracker.OnBar([pool], BarAt(1, Level - 1m, Level - 0.50m));
+        Assert.Single(armed.NewlyArmed);
+
+        var confirmed = tracker.OnBar([pool], BarAt(2, Level + 2.50m, Level - 1m));
+        Assert.Single(confirmed.Confirmed);
+        Assert.Equal(PoolSide.SellSide, confirmed.Confirmed[0].Side);
+    }
+
+    [Fact]
+    public void SellSideExtremeIsTheLowestLow()
+    {
+        var (tracker, _) = NewTracker();
+        var pool = Pool(PoolSide.SellSide);
+
+        tracker.OnBar([pool], BarAt(1, Level - 1m, Level - 3m));
+        tracker.OnBar([pool], BarAt(2, Level - 1m, Level - 9m));
+        var result = tracker.OnBar([pool], BarAt(3, Level + 3m, Level - 2m));
+
+        Assert.Equal(Level - 9m, result.Confirmed[0].ExtremePrice);
+        Assert.Equal(36m, result.Confirmed[0].PenetrationTicks);
+    }
+
+    [Fact]
+    public void ResetClearsArmedSweeps()
+    {
+        var (tracker, _) = NewTracker();
+        tracker.OnBar([Pool()], BarAt(1, Level + 2m, Level + 1m));
+
+        tracker.Reset();
+
+        Assert.Empty(tracker.ArmedSweeps);
+    }
+}
+```
+
+- [ ] **Step 2: Tests laufen lassen, Fehlschlag bestätigen**
+
+Run: `dotnet test tests/StopHunt.Core.Tests --filter SweepTrackerTests`
+Expected: FAIL — `SweepTracker` existiert nicht.
+
+- [ ] **Step 3: Ergebnistypen schreiben**
+
+`src/StopHunt.Core/ArmedSweep.cs`:
+
+```csharp
+namespace StopHunt.Core;
+
+/// <summary>A penetration in progress: price is through the level and the return clock is running.</summary>
+public sealed class ArmedSweep
+{
+    public required LiquidityPool Pool { get; init; }
+    public required int ArmBarIndex { get; init; }
+    public required DateTime ArmTimeUtc { get; init; }
+
+    /// <summary>Furthest price reached beyond the level so far.</summary>
+    public required decimal ExtremePrice { get; set; }
+
+    public SweepState State { get; set; } = SweepState.Armed;
+}
+```
+
+`src/StopHunt.Core/SweepGeometry.cs`:
+
+```csharp
+namespace StopHunt.Core;
+
+/// <summary>
+/// A confirmed hunt, geometry only. The orderflow metrics and the score are added
+/// separately so the state machine stays independent of how sweeps are graded.
+/// </summary>
+public sealed record SweepGeometry(
+    LiquidityPool Pool,
+    PoolSide Side,
+    int ArmBarIndex,
+    int ConfirmBarIndex,
+    DateTime ArmTimeUtc,
+    DateTime ConfirmTimeUtc,
+    decimal ExtremePrice,
+    decimal PenetrationTicks,
+    double SecondsBeyond,
+    double ReclaimSpeedTicksPerSec);
+
+/// <summary>What one bar did to the tracked sweeps.</summary>
+public sealed record SweepTrackerResult(
+    IReadOnlyList<LiquidityPool> NewlyArmed,
+    IReadOnlyList<SweepGeometry> Confirmed,
+    IReadOnlyList<ArmedSweep> Expired);
+```
+
+- [ ] **Step 4: `SweepTracker` schreiben**
+
+`src/StopHunt.Core/SweepTracker.cs`:
+
+```csharp
+namespace StopHunt.Core;
+
+/// <summary>
+/// The state machine: Idle -> Armed on penetration, then Confirmed on reclaim inside
+/// the window or Expired when it runs out.
+///
+/// Penetration depth is deliberately not a filter. The market can take a level by five
+/// ticks or fifty and either way the stops behind it are gone; only whether price comes
+/// back decides whether it was a hunt or a genuine breakout.
+/// </summary>
+public sealed class SweepTracker
+{
+    private readonly StopHuntSettings _settings;
+    private readonly List<ArmedSweep> _armed = [];
+
+    public SweepTracker(StopHuntSettings settings)
+        => _settings = settings ?? throw new ArgumentNullException(nameof(settings));
+
+    public IReadOnlyList<ArmedSweep> ArmedSweeps => _armed;
+
+    public void Reset() => _armed.Clear();
+
+    public SweepTrackerResult OnBar(IReadOnlyList<LiquidityPool> activePools, Bar bar)
+    {
+        ArgumentNullException.ThrowIfNull(activePools);
+        ArgumentNullException.ThrowIfNull(bar);
+
+        var newlyArmed = ArmNewPenetrations(activePools, bar);
+        var (confirmed, expired) = AdvanceArmedSweeps(bar);
+
+        return new SweepTrackerResult(newlyArmed, confirmed, expired);
+    }
+
+    private List<LiquidityPool> ArmNewPenetrations(IReadOnlyList<LiquidityPool> activePools, Bar bar)
+    {
+        var minPenetration = _settings.TicksToPrice(_settings.MinPenetrationTicks);
+        var armed = new List<LiquidityPool>();
+
+        foreach (var pool in activePools)
+        {
+            if (!pool.IsActive || _armed.Any(a => a.Pool.Id == pool.Id))
+                continue;
+
+            var extreme = pool.Side == PoolSide.BuySide ? bar.High : bar.Low;
+            var penetrated = pool.Side == PoolSide.BuySide
+                ? extreme >= pool.Price + minPenetration
+                : extreme <= pool.Price - minPenetration;
+
+            if (!penetrated)
+                continue;
+
+            _armed.Add(new ArmedSweep
+            {
+                Pool = pool,
+                ArmBarIndex = bar.Index,
+                ArmTimeUtc = bar.OpenTimeUtc,
+                ExtremePrice = extreme
+            });
+
+            armed.Add(pool);
+        }
+
+        return armed;
+    }
+
+    private (List<SweepGeometry> Confirmed, List<ArmedSweep> Expired) AdvanceArmedSweeps(Bar bar)
+    {
+        var reclaimBuffer = _settings.TicksToPrice(_settings.ReclaimBufferTicks);
+        var confirmed = new List<SweepGeometry>();
+        var expired = new List<ArmedSweep>();
+
+        foreach (var sweep in _armed.ToList())
+        {
+            var side = sweep.Pool.Side;
+
+            sweep.ExtremePrice = side == PoolSide.BuySide
+                ? Math.Max(sweep.ExtremePrice, bar.High)
+                : Math.Min(sweep.ExtremePrice, bar.Low);
+
+            var reclaimed = side == PoolSide.BuySide
+                ? bar.Low <= sweep.Pool.Price - reclaimBuffer
+                : bar.High >= sweep.Pool.Price + reclaimBuffer;
+
+            // Reclaim is checked before expiry on purpose: if the market came back, it was
+            // a hunt, even on the bar that also runs out the clock.
+            if (reclaimed)
+            {
+                sweep.State = SweepState.Confirmed;
+                confirmed.Add(BuildGeometry(sweep, bar));
+                _armed.Remove(sweep);
+                continue;
+            }
+
+            if (HasExpired(sweep, bar))
+            {
+                sweep.State = SweepState.Expired;
+                expired.Add(sweep);
+                _armed.Remove(sweep);
+            }
+        }
+
+        return (confirmed, expired);
+    }
+
+    private bool HasExpired(ArmedSweep sweep, Bar bar)
+    {
+        var elapsed = (bar.CloseTimeUtc - sweep.ArmTimeUtc).TotalSeconds;
+        if (elapsed > _settings.ReturnWindowSeconds)
+            return true;
+
+        return _settings.MaxReturnBars > 0
+               && bar.Index - sweep.ArmBarIndex > _settings.MaxReturnBars;
+    }
+
+    private SweepGeometry BuildGeometry(ArmedSweep sweep, Bar bar)
+    {
+        var pool = sweep.Pool;
+
+        var penetration = pool.Side == PoolSide.BuySide
+            ? sweep.ExtremePrice - pool.Price
+            : pool.Price - sweep.ExtremePrice;
+
+        var penetrationTicks = _settings.PriceToTicks(penetration);
+        var seconds = (bar.CloseTimeUtc - sweep.ArmTimeUtc).TotalSeconds;
+
+        // A zero-length window means penetration and reclaim landed in the same instant,
+        // which is as fast as a reclaim gets — report the raw tick count rather than
+        // dividing by zero.
+        var speed = seconds > 0d ? (double)penetrationTicks / seconds : (double)penetrationTicks;
+
+        return new SweepGeometry(
+            Pool: pool,
+            Side: pool.Side,
+            ArmBarIndex: sweep.ArmBarIndex,
+            ConfirmBarIndex: bar.Index,
+            ArmTimeUtc: sweep.ArmTimeUtc,
+            ConfirmTimeUtc: bar.CloseTimeUtc,
+            ExtremePrice: sweep.ExtremePrice,
+            PenetrationTicks: penetrationTicks,
+            SecondsBeyond: seconds,
+            ReclaimSpeedTicksPerSec: speed);
+    }
+}
+```
+
+- [ ] **Step 5: Tests laufen lassen und grün bestätigen**
+
+Run: `dotnet test tests/StopHunt.Core.Tests --filter SweepTrackerTests`
+Expected: PASS, 20 Tests.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add -A
+git commit -m "Add sweep tracker state machine
+
+Penetration depth is deliberately not a filter: the market can take a level by
+five ticks or fifty and either way the stops behind it are gone. Only whether
+price returns inside the window decides hunt versus genuine breakout.
+
+Reclaim is checked before expiry so a bar that both brings price back and runs
+out the clock counts as a hunt. The window boundary itself is inclusive - expiry
+needs strictly more elapsed time than the window."
+```
+
+---
+
+**Der Plan wird in Teilen geschrieben.** Tasks 11–16 folgen im nächsten Schritt.
