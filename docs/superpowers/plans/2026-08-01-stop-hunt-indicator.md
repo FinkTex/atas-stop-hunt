@@ -2301,4 +2301,782 @@ so an evening bar and the following morning share one trading day."
 
 ---
 
-**Der Plan wird in Teilen geschrieben.** Tasks 8–16 folgen im nächsten Schritt.
+### Task 8: `SessionPoolDetector`
+
+ONH/ONL, Initial Balance und RTH-Range. Die zentrale Regel: eine laufende Session hat ein bewegliches Extrem und ist deshalb **noch kein Pool** — sie friert erst mit Session-Ende ein.
+
+**Files:**
+- Create: `src/StopHunt.Core/Detectors/SessionPoolDetector.cs`
+- Create: `tests/StopHunt.Core.Tests/Detectors/SessionPoolDetectorTests.cs`
+
+**Interfaces:**
+- Consumes: `Bar`, `LiquidityPool`, `SessionClock`, `StopHuntSettings`
+- Produces:
+  - `SessionPoolDetector(StopHuntSettings settings, SessionClock clock, Func<int> idGenerator)`
+  - `IReadOnlyList<LiquidityPool> OnBar(Bar bar)`
+  - `void Reset()`
+
+- [ ] **Step 1: Failing tests schreiben**
+
+`tests/StopHunt.Core.Tests/Detectors/SessionPoolDetectorTests.cs`:
+
+```csharp
+using StopHunt.Core;
+using StopHunt.Core.Detectors;
+using Xunit;
+
+namespace StopHunt.Core.Tests.Detectors;
+
+public class SessionPoolDetectorTests
+{
+    /// <summary>Globex open on 2026-01-15 (17:00 CT = 23:00 UTC in winter). Everything
+    /// from here belongs to the 2026-01-16 trading day.</summary>
+    private static readonly DateTime GlobexOpenUtc = new(2026, 1, 15, 23, 0, 0, DateTimeKind.Utc);
+
+    // 30-minute bars from the Globex open. Landmark indices:
+    //   0  = 17:00 CT, overnight opens
+    //   31 = 08:30 CT, RTH and IB open  -> overnight freezes here
+    //   33 = 09:30 CT, IB closes        -> IB freezes here
+    //   44 = 15:00 CT, RTH closes       -> RTH freezes here
+    private const int OvernightFreezeBar = 31;
+    private const int IbFreezeBar = 33;
+    private const int RthFreezeBar = 44;
+
+    private static List<Bar> Bars(int count = 46)
+    {
+        var builder = BarBuilder.Create()
+            .StartingAt(GlobexOpenUtc)
+            .WithBarLength(TimeSpan.FromMinutes(30));
+
+        for (var i = 0; i < count; i++) builder.Bar(20000m, 19990m);
+        return builder.Build().ToList();
+    }
+
+    private static List<LiquidityPool> RunUpTo(IReadOnlyList<Bar> bars, int lastIndex)
+    {
+        var settings = new StopHuntSettings();
+        var nextId = 0;
+        var detector = new SessionPoolDetector(settings, new SessionClock(settings), () => nextId++);
+
+        var pools = new List<LiquidityPool>();
+        for (var i = 0; i <= lastIndex; i++) pools.AddRange(detector.OnBar(bars[i]));
+        return pools;
+    }
+
+    [Fact]
+    public void ARunningOvernightSessionProducesNoPool()
+    {
+        // The extreme is still moving, so there is nothing to hunt yet.
+        var pools = RunUpTo(Bars(), OvernightFreezeBar - 1);
+
+        Assert.Empty(pools);
+    }
+
+    [Fact]
+    public void OvernightFreezesIntoTwoPoolsAtTheRthOpen()
+    {
+        var pools = RunUpTo(Bars(), OvernightFreezeBar);
+
+        var overnight = pools.Where(p => p.Type == PoolType.OvernightHighLow).ToList();
+        Assert.Equal(2, overnight.Count);
+        Assert.Contains(overnight, p => p.Side == PoolSide.BuySide);
+        Assert.Contains(overnight, p => p.Side == PoolSide.SellSide);
+    }
+
+    [Fact]
+    public void OvernightHighTakesTheHighestHighOfTheSession()
+    {
+        var bars = Bars();
+        bars[10] = bars[10] with { High = 20050m };
+
+        var pools = RunUpTo(bars, OvernightFreezeBar);
+
+        var onh = pools.Single(p => p.Type == PoolType.OvernightHighLow && p.Side == PoolSide.BuySide);
+        Assert.Equal(20050m, onh.Price);
+    }
+
+    [Fact]
+    public void OvernightLowTakesTheLowestLowOfTheSession()
+    {
+        var bars = Bars();
+        bars[12] = bars[12] with { Low = 19900m };
+
+        var pools = RunUpTo(bars, OvernightFreezeBar);
+
+        var onl = pools.Single(p => p.Type == PoolType.OvernightHighLow && p.Side == PoolSide.SellSide);
+        Assert.Equal(19900m, onl.Price);
+    }
+
+    [Fact]
+    public void ThePoolIsAnchoredToTheBarThatMadeTheExtreme()
+    {
+        // The line should start where the level was formed, not where the session ended.
+        var bars = Bars();
+        bars[10] = bars[10] with { High = 20050m };
+
+        var pools = RunUpTo(bars, OvernightFreezeBar);
+
+        var onh = pools.Single(p => p.Type == PoolType.OvernightHighLow && p.Side == PoolSide.BuySide);
+        Assert.Equal(10, onh.CreatedBarIndex);
+    }
+
+    [Fact]
+    public void InitialBalanceFreezesAfterTheConfiguredMinutes()
+    {
+        var beforeClose = RunUpTo(Bars(), IbFreezeBar - 1);
+        Assert.DoesNotContain(beforeClose, p => p.Type == PoolType.InitialBalance);
+
+        var afterClose = RunUpTo(Bars(), IbFreezeBar);
+        Assert.Equal(2, afterClose.Count(p => p.Type == PoolType.InitialBalance));
+    }
+
+    [Fact]
+    public void InitialBalanceOnlyCoversItsOwnWindow()
+    {
+        var bars = Bars();
+        bars[31] = bars[31] with { High = 20040m };   // inside the IB window
+        bars[40] = bars[40] with { High = 20080m };   // later in RTH, must not count
+
+        var pools = RunUpTo(bars, IbFreezeBar);
+
+        var ibh = pools.Single(p => p.Type == PoolType.InitialBalance && p.Side == PoolSide.BuySide);
+        Assert.Equal(20040m, ibh.Price);
+    }
+
+    [Fact]
+    public void RthFreezesAtTheClose()
+    {
+        var beforeClose = RunUpTo(Bars(), RthFreezeBar - 1);
+        Assert.DoesNotContain(beforeClose, p => p.Type == PoolType.RthHighLow);
+
+        var afterClose = RunUpTo(Bars(), RthFreezeBar);
+        Assert.Equal(2, afterClose.Count(p => p.Type == PoolType.RthHighLow));
+    }
+
+    [Fact]
+    public void RthRangeSpansTheWholeSessionNotJustTheInitialBalance()
+    {
+        var bars = Bars();
+        bars[31] = bars[31] with { High = 20040m };
+        bars[40] = bars[40] with { High = 20080m };
+
+        var pools = RunUpTo(bars, RthFreezeBar);
+
+        var rthHigh = pools.Single(p => p.Type == PoolType.RthHighLow && p.Side == PoolSide.BuySide);
+        Assert.Equal(20080m, rthHigh.Price);
+    }
+
+    [Fact]
+    public void EachSessionFreezesExactlyOnce()
+    {
+        var pools = RunUpTo(Bars(), 45);
+
+        Assert.Equal(2, pools.Count(p => p.Type == PoolType.OvernightHighLow));
+        Assert.Equal(2, pools.Count(p => p.Type == PoolType.InitialBalance));
+        Assert.Equal(2, pools.Count(p => p.Type == PoolType.RthHighLow));
+    }
+
+    [Fact]
+    public void ANewTradingDayStartsFreshAccumulators()
+    {
+        // 96 half-hour bars covers two Globex opens, so the overnight session runs twice.
+        var pools = RunUpTo(Bars(100), 99);
+
+        Assert.Equal(4, pools.Count(p => p.Type == PoolType.OvernightHighLow));
+    }
+
+    [Fact]
+    public void PoolsCarryTheTimestampOfTheExtremeBar()
+    {
+        var bars = Bars();
+        bars[10] = bars[10] with { High = 20050m };
+
+        var pools = RunUpTo(bars, OvernightFreezeBar);
+
+        var onh = pools.Single(p => p.Type == PoolType.OvernightHighLow && p.Side == PoolSide.BuySide);
+        Assert.Equal(bars[10].OpenTimeUtc, onh.CreatedTimeUtc);
+    }
+
+    [Fact]
+    public void ResetDropsPartiallyAccumulatedSessions()
+    {
+        var settings = new StopHuntSettings();
+        var nextId = 0;
+        var detector = new SessionPoolDetector(settings, new SessionClock(settings), () => nextId++);
+        var bars = Bars();
+
+        for (var i = 0; i < OvernightFreezeBar; i++) detector.OnBar(bars[i]);
+        detector.Reset();
+
+        // The overnight accumulator is gone, so the RTH open has nothing to freeze.
+        var pools = detector.OnBar(bars[OvernightFreezeBar]);
+
+        Assert.DoesNotContain(pools, p => p.Type == PoolType.OvernightHighLow);
+    }
+}
+```
+
+- [ ] **Step 2: Tests laufen lassen, Fehlschlag bestätigen**
+
+Run: `dotnet test tests/StopHunt.Core.Tests --filter SessionPoolDetectorTests`
+Expected: FAIL — `SessionPoolDetector` existiert nicht.
+
+- [ ] **Step 3: `SessionPoolDetector` schreiben**
+
+`src/StopHunt.Core/Detectors/SessionPoolDetector.cs`:
+
+```csharp
+namespace StopHunt.Core.Detectors;
+
+/// <summary>
+/// Freezes session extremes into pools. Overnight high/low is the important one for
+/// index futures: those are the stops the cash open typically reaches for.
+///
+/// A running session is deliberately not a pool. Its extreme still moves, so arming a
+/// sweep against it would mean tracking a level that walks away from the tracker.
+/// </summary>
+public sealed class SessionPoolDetector
+{
+    private readonly StopHuntSettings _settings;
+    private readonly SessionClock _clock;
+    private readonly Func<int> _idGenerator;
+
+    private readonly SessionRange _overnight = new();
+    private readonly SessionRange _initialBalance = new();
+    private readonly SessionRange _rth = new();
+
+    private DateOnly? _tradingDay;
+
+    public SessionPoolDetector(StopHuntSettings settings, SessionClock clock, Func<int> idGenerator)
+    {
+        _settings = settings ?? throw new ArgumentNullException(nameof(settings));
+        _clock = clock ?? throw new ArgumentNullException(nameof(clock));
+        _idGenerator = idGenerator ?? throw new ArgumentNullException(nameof(idGenerator));
+    }
+
+    public void Reset()
+    {
+        _overnight.Clear();
+        _initialBalance.Clear();
+        _rth.Clear();
+        _tradingDay = null;
+    }
+
+    public IReadOnlyList<LiquidityPool> OnBar(Bar bar)
+    {
+        ArgumentNullException.ThrowIfNull(bar);
+
+        var created = new List<LiquidityPool>(2);
+        var day = _clock.TradingDay(bar.OpenTimeUtc);
+
+        if (_tradingDay is not null && day != _tradingDay)
+        {
+            // A gap in the data can skip past a session close, so flush before rolling over.
+            Freeze(_overnight, PoolType.OvernightHighLow, created);
+            Freeze(_initialBalance, PoolType.InitialBalance, created);
+            Freeze(_rth, PoolType.RthHighLow, created);
+        }
+
+        _tradingDay = day;
+
+        Accumulate(_overnight, PoolType.OvernightHighLow, _clock.IsInOvernight(bar.OpenTimeUtc), bar, created);
+        Accumulate(_initialBalance, PoolType.InitialBalance, _clock.IsInInitialBalance(bar.OpenTimeUtc), bar, created);
+        Accumulate(_rth, PoolType.RthHighLow, _clock.IsInRth(bar.OpenTimeUtc), bar, created);
+
+        return created;
+    }
+
+    private void Accumulate(
+        SessionRange range, PoolType type, bool inSession, Bar bar, List<LiquidityPool> created)
+    {
+        if (inSession)
+        {
+            range.Add(bar);
+            return;
+        }
+
+        // First bar outside the window: the session just closed and its extremes are final.
+        Freeze(range, type, created);
+    }
+
+    private void Freeze(SessionRange range, PoolType type, List<LiquidityPool> created)
+    {
+        if (!range.HasData)
+            return;
+
+        created.Add(MakePool(type, PoolSide.BuySide, range.High, range.HighBarIndex, range.HighTimeUtc));
+        created.Add(MakePool(type, PoolSide.SellSide, range.Low, range.LowBarIndex, range.LowTimeUtc));
+        range.Clear();
+    }
+
+    private LiquidityPool MakePool(
+        PoolType type, PoolSide side, decimal price, int barIndex, DateTime timeUtc) => new()
+    {
+        Id = _idGenerator(),
+        Side = side,
+        Price = price,
+        Type = type,
+        CreatedBarIndex = barIndex,
+        CreatedTimeUtc = timeUtc
+    };
+
+    /// <summary>Running high/low of one session, anchored to the bars that made the extremes
+    /// so the drawn line starts where the level was formed.</summary>
+    private sealed class SessionRange
+    {
+        public decimal High { get; private set; }
+        public decimal Low { get; private set; }
+        public int HighBarIndex { get; private set; } = -1;
+        public int LowBarIndex { get; private set; } = -1;
+        public DateTime HighTimeUtc { get; private set; }
+        public DateTime LowTimeUtc { get; private set; }
+
+        public bool HasData => HighBarIndex >= 0;
+
+        public void Add(Bar bar)
+        {
+            if (!HasData || bar.High > High)
+            {
+                High = bar.High;
+                HighBarIndex = bar.Index;
+                HighTimeUtc = bar.OpenTimeUtc;
+            }
+
+            if (LowBarIndex < 0 || bar.Low < Low)
+            {
+                Low = bar.Low;
+                LowBarIndex = bar.Index;
+                LowTimeUtc = bar.OpenTimeUtc;
+            }
+        }
+
+        public void Clear()
+        {
+            High = 0m;
+            Low = 0m;
+            HighBarIndex = -1;
+            LowBarIndex = -1;
+        }
+    }
+}
+```
+
+- [ ] **Step 4: Tests laufen lassen und grün bestätigen**
+
+Run: `dotnet test tests/StopHunt.Core.Tests --filter SessionPoolDetectorTests`
+Expected: PASS, 13 Tests.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add -A
+git commit -m "Add session pool detector for overnight, IB and RTH ranges
+
+A running session is deliberately not a pool: its extreme still moves, so arming
+a sweep against it would mean tracking a level that walks away. Ranges freeze on
+the first bar outside their window.
+
+Pools anchor to the bar that made the extreme rather than the bar the session
+closed on, so the drawn line starts where the level was actually formed."
+```
+
+---
+
+### Task 9: `ReferenceLevelDetector`
+
+PDH / PDL / PDC und PWH / PWL. Bei Index-Futures ist „Vortageshoch" mehrdeutig, deshalb der Schalter `UseFullSessionReferenceLevels`: RTH-only (Default) oder inklusive Globex.
+
+**Files:**
+- Create: `src/StopHunt.Core/Detectors/ReferenceLevelDetector.cs`
+- Create: `tests/StopHunt.Core.Tests/Detectors/ReferenceLevelDetectorTests.cs`
+
+**Interfaces:**
+- Consumes: `Bar`, `LiquidityPool`, `SessionClock`, `StopHuntSettings`
+- Produces:
+  - `ReferenceLevelDetector(StopHuntSettings settings, SessionClock clock, Func<int> idGenerator)`
+  - `IReadOnlyList<LiquidityPool> OnBar(Bar bar)`
+  - `void Reset()`
+
+- [ ] **Step 1: Failing tests schreiben**
+
+`tests/StopHunt.Core.Tests/Detectors/ReferenceLevelDetectorTests.cs`:
+
+```csharp
+using StopHunt.Core;
+using StopHunt.Core.Detectors;
+using Xunit;
+
+namespace StopHunt.Core.Tests.Detectors;
+
+public class ReferenceLevelDetectorTests
+{
+    private static readonly DateTime GlobexOpenUtc = new(2026, 1, 15, 23, 0, 0, DateTimeKind.Utc);
+
+    /// <summary>One-hour bars from the Globex open. 24 bars is exactly one trading day,
+    /// so bar 24 is the first bar of the next day and triggers the previous day's freeze.</summary>
+    private static List<Bar> Bars(int count)
+    {
+        var builder = BarBuilder.Create()
+            .StartingAt(GlobexOpenUtc)
+            .WithBarLength(TimeSpan.FromHours(1));
+
+        for (var i = 0; i < count; i++) builder.Bar(20000m, 19990m);
+        return builder.Build().ToList();
+    }
+
+    private static List<LiquidityPool> Run(IReadOnlyList<Bar> bars, StopHuntSettings? settings = null)
+    {
+        settings ??= new StopHuntSettings();
+        var nextId = 0;
+        var detector = new ReferenceLevelDetector(settings, new SessionClock(settings), () => nextId++);
+
+        var pools = new List<LiquidityPool>();
+        foreach (var bar in bars) pools.AddRange(detector.OnBar(bar));
+        return pools;
+    }
+
+    // Landmarks for the 2026-01-16 trading day, in bar indices from the Globex open:
+    //   bar 15 = 08:00 CT (overnight, outside RTH)
+    //   bar 16 = 09:00 CT (inside RTH)
+    //   bar 21 = 14:00 CT (inside RTH, last full RTH hour)
+    //   bar 24 = 17:00 CT (Globex open, next trading day)
+
+    [Fact]
+    public void TheFirstDayProducesNoPoolsWhileItIsStillRunning()
+    {
+        Assert.Empty(Run(Bars(23)));
+    }
+
+    [Fact]
+    public void PreviousDayLevelsAppearOnTheFirstBarOfTheNextTradingDay()
+    {
+        var pools = Run(Bars(25));
+
+        Assert.Equal(2, pools.Count(p => p.Type == PoolType.PrevDayHighLow));
+        Assert.Single(pools, p => p.Type == PoolType.PrevDayClose);
+    }
+
+    [Fact]
+    public void PreviousDayHighIgnoresOvernightByDefault()
+    {
+        var bars = Bars(25);
+        bars[15] = bars[15] with { High = 20500m };   // overnight spike, must be ignored
+        bars[16] = bars[16] with { High = 20100m };   // RTH high
+
+        var pools = Run(bars);
+
+        var pdh = pools.Single(p => p.Type == PoolType.PrevDayHighLow && p.Side == PoolSide.BuySide);
+        Assert.Equal(20100m, pdh.Price);
+    }
+
+    [Fact]
+    public void PreviousDayHighIncludesOvernightWhenFullSessionIsEnabled()
+    {
+        var bars = Bars(25);
+        bars[15] = bars[15] with { High = 20500m };
+        bars[16] = bars[16] with { High = 20100m };
+
+        var pools = Run(bars, new StopHuntSettings { UseFullSessionReferenceLevels = true });
+
+        var pdh = pools.Single(p => p.Type == PoolType.PrevDayHighLow && p.Side == PoolSide.BuySide);
+        Assert.Equal(20500m, pdh.Price);
+    }
+
+    [Fact]
+    public void PreviousDayLowUsesTheLowestQualifyingBar()
+    {
+        var bars = Bars(25);
+        bars[18] = bars[18] with { Low = 19800m };
+
+        var pools = Run(bars);
+
+        var pdl = pools.Single(p => p.Type == PoolType.PrevDayHighLow && p.Side == PoolSide.SellSide);
+        Assert.Equal(19800m, pdl.Price);
+    }
+
+    [Fact]
+    public void PreviousDayCloseIsTheCloseOfTheLastQualifyingBar()
+    {
+        var bars = Bars(25);
+        bars[21] = bars[21] with { Close = 20042m };
+
+        var pools = Run(bars);
+
+        Assert.Equal(20042m, pools.Single(p => p.Type == PoolType.PrevDayClose).Price);
+    }
+
+    [Fact]
+    public void PreviousDayCloseIsRegisteredAsABuySidePool()
+    {
+        // PDC is a magnet rather than a one-sided stop cluster. It is filed on the buy
+        // side by convention so the renderer has a side to colour it with; strength keeps
+        // it visually quiet.
+        var pools = Run(Bars(25));
+
+        Assert.Equal(PoolSide.BuySide, pools.Single(p => p.Type == PoolType.PrevDayClose).Side);
+    }
+
+    [Fact]
+    public void ADayWithNoRthBarsProducesNoPreviousDayLevels()
+    {
+        // A data gap covering the whole session must not emit a zero-priced level.
+        var builder = BarBuilder.Create()
+            .StartingAt(GlobexOpenUtc)
+            .WithBarLength(TimeSpan.FromHours(1));
+
+        for (var i = 0; i < 8; i++) builder.Bar(20000m, 19990m);   // overnight only
+        builder.StartingAt(GlobexOpenUtc.AddDays(1)).Bar(20000m, 19990m);
+
+        Assert.Empty(Run(builder.Build()));
+    }
+
+    [Fact]
+    public void PreviousWeekLevelsAppearAfterTheWeekRolls()
+    {
+        // 2026-01-15 is a Thursday, so 8 days of bars crosses one week boundary.
+        var pools = Run(Bars(24 * 9));
+
+        Assert.Equal(2, pools.Count(p => p.Type == PoolType.PrevWeekHighLow));
+    }
+
+    [Fact]
+    public void PreviousWeekHighIsTheHighestOfThatWeek()
+    {
+        var bars = Bars(24 * 9);
+        bars[16] = bars[16] with { High = 20300m };   // Friday RTH of week one
+
+        var pools = Run(bars);
+
+        var pwh = pools.Single(p => p.Type == PoolType.PrevWeekHighLow && p.Side == PoolSide.BuySide);
+        Assert.Equal(20300m, pwh.Price);
+    }
+
+    [Fact]
+    public void PoolsAnchorToTheBarThatMadeTheExtreme()
+    {
+        var bars = Bars(25);
+        bars[18] = bars[18] with { High = 20200m };
+
+        var pools = Run(bars);
+
+        var pdh = pools.Single(p => p.Type == PoolType.PrevDayHighLow && p.Side == PoolSide.BuySide);
+        Assert.Equal(18, pdh.CreatedBarIndex);
+    }
+
+    [Fact]
+    public void ResetDropsTheAccumulatedDay()
+    {
+        var settings = new StopHuntSettings();
+        var nextId = 0;
+        var detector = new ReferenceLevelDetector(settings, new SessionClock(settings), () => nextId++);
+        var bars = Bars(25);
+
+        for (var i = 0; i < 24; i++) detector.OnBar(bars[i]);
+        detector.Reset();
+
+        Assert.Empty(detector.OnBar(bars[24]));
+    }
+}
+```
+
+- [ ] **Step 2: Tests laufen lassen, Fehlschlag bestätigen**
+
+Run: `dotnet test tests/StopHunt.Core.Tests --filter ReferenceLevelDetectorTests`
+Expected: FAIL — `ReferenceLevelDetector` existiert nicht.
+
+- [ ] **Step 3: `ReferenceLevelDetector` schreiben**
+
+`src/StopHunt.Core/Detectors/ReferenceLevelDetector.cs`:
+
+```csharp
+using System.Globalization;
+
+namespace StopHunt.Core.Detectors;
+
+/// <summary>
+/// Previous day high/low/close and previous week high/low.
+///
+/// For index futures "yesterday's high" is ambiguous: the RTH high and the full-session
+/// high including Globex are different prices, and both are levels traders watch.
+/// UseFullSessionReferenceLevels picks which one this detector reports.
+/// </summary>
+public sealed class ReferenceLevelDetector
+{
+    private readonly StopHuntSettings _settings;
+    private readonly SessionClock _clock;
+    private readonly Func<int> _idGenerator;
+
+    private readonly PeriodRange _day = new();
+    private readonly PeriodRange _week = new();
+
+    private DateOnly? _tradingDay;
+    private int? _weekKey;
+
+    public ReferenceLevelDetector(StopHuntSettings settings, SessionClock clock, Func<int> idGenerator)
+    {
+        _settings = settings ?? throw new ArgumentNullException(nameof(settings));
+        _clock = clock ?? throw new ArgumentNullException(nameof(clock));
+        _idGenerator = idGenerator ?? throw new ArgumentNullException(nameof(idGenerator));
+    }
+
+    public void Reset()
+    {
+        _day.Clear();
+        _week.Clear();
+        _tradingDay = null;
+        _weekKey = null;
+    }
+
+    public IReadOnlyList<LiquidityPool> OnBar(Bar bar)
+    {
+        ArgumentNullException.ThrowIfNull(bar);
+
+        var created = new List<LiquidityPool>(3);
+        var day = _clock.TradingDay(bar.OpenTimeUtc);
+        var week = WeekKey(day);
+
+        if (_tradingDay is not null && day != _tradingDay)
+            FreezeDay(created);
+
+        if (_weekKey is not null && week != _weekKey)
+            FreezeWeek(created);
+
+        _tradingDay = day;
+        _weekKey = week;
+
+        if (Qualifies(bar))
+        {
+            _day.Add(bar);
+            _week.Add(bar);
+        }
+
+        return created;
+    }
+
+    /// <summary>Whether a bar counts toward the reference levels. RTH-only by default,
+    /// because that is the range most participants quote.</summary>
+    private bool Qualifies(Bar bar)
+        => _settings.UseFullSessionReferenceLevels || _clock.IsInRth(bar.OpenTimeUtc);
+
+    private static int WeekKey(DateOnly day)
+    {
+        var date = day.ToDateTime(TimeOnly.MinValue);
+        var week = ISOWeek.GetWeekOfYear(date);
+        return ISOWeek.GetYear(date) * 100 + week;
+    }
+
+    private void FreezeDay(List<LiquidityPool> created)
+    {
+        if (!_day.HasData)
+            return;
+
+        created.Add(MakePool(PoolType.PrevDayHighLow, PoolSide.BuySide,
+                             _day.High, _day.HighBarIndex, _day.HighTimeUtc));
+        created.Add(MakePool(PoolType.PrevDayHighLow, PoolSide.SellSide,
+                             _day.Low, _day.LowBarIndex, _day.LowTimeUtc));
+
+        // PDC is a magnet rather than a one-sided stop cluster; it is filed on the buy
+        // side purely so the renderer has a side to colour it with.
+        created.Add(MakePool(PoolType.PrevDayClose, PoolSide.BuySide,
+                             _day.Close, _day.CloseBarIndex, _day.CloseTimeUtc));
+
+        _day.Clear();
+    }
+
+    private void FreezeWeek(List<LiquidityPool> created)
+    {
+        if (!_week.HasData)
+            return;
+
+        created.Add(MakePool(PoolType.PrevWeekHighLow, PoolSide.BuySide,
+                             _week.High, _week.HighBarIndex, _week.HighTimeUtc));
+        created.Add(MakePool(PoolType.PrevWeekHighLow, PoolSide.SellSide,
+                             _week.Low, _week.LowBarIndex, _week.LowTimeUtc));
+
+        _week.Clear();
+    }
+
+    private LiquidityPool MakePool(
+        PoolType type, PoolSide side, decimal price, int barIndex, DateTime timeUtc) => new()
+    {
+        Id = _idGenerator(),
+        Side = side,
+        Price = price,
+        Type = type,
+        CreatedBarIndex = barIndex,
+        CreatedTimeUtc = timeUtc
+    };
+
+    /// <summary>Running high/low/close over an arbitrary period, anchored to the bars
+    /// that produced each value.</summary>
+    private sealed class PeriodRange
+    {
+        public decimal High { get; private set; }
+        public decimal Low { get; private set; }
+        public decimal Close { get; private set; }
+        public int HighBarIndex { get; private set; } = -1;
+        public int LowBarIndex { get; private set; } = -1;
+        public int CloseBarIndex { get; private set; } = -1;
+        public DateTime HighTimeUtc { get; private set; }
+        public DateTime LowTimeUtc { get; private set; }
+        public DateTime CloseTimeUtc { get; private set; }
+
+        public bool HasData => HighBarIndex >= 0;
+
+        public void Add(Bar bar)
+        {
+            if (!HasData || bar.High > High)
+            {
+                High = bar.High;
+                HighBarIndex = bar.Index;
+                HighTimeUtc = bar.OpenTimeUtc;
+            }
+
+            if (LowBarIndex < 0 || bar.Low < Low)
+            {
+                Low = bar.Low;
+                LowBarIndex = bar.Index;
+                LowTimeUtc = bar.OpenTimeUtc;
+            }
+
+            Close = bar.Close;
+            CloseBarIndex = bar.Index;
+            CloseTimeUtc = bar.OpenTimeUtc;
+        }
+
+        public void Clear()
+        {
+            High = 0m;
+            Low = 0m;
+            Close = 0m;
+            HighBarIndex = -1;
+            LowBarIndex = -1;
+            CloseBarIndex = -1;
+        }
+    }
+}
+```
+
+- [ ] **Step 4: Tests laufen lassen und grün bestätigen**
+
+Run: `dotnet test tests/StopHunt.Core.Tests --filter ReferenceLevelDetectorTests`
+Expected: PASS, 12 Tests.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add -A
+git commit -m "Add reference level detector for PDH/PDL/PDC and PWH/PWL
+
+For index futures 'yesterday's high' is ambiguous - the RTH high and the
+full-session high including Globex are different prices and both get watched.
+UseFullSessionReferenceLevels picks which one is reported; RTH-only is the
+default because that is the range most participants quote.
+
+A period with no qualifying bars emits nothing rather than a zero-priced level,
+so a data gap cannot plant a phantom pool at price 0."
+```
+
+---
+
+**Der Plan wird in Teilen geschrieben.** Tasks 10–16 folgen im nächsten Schritt.
