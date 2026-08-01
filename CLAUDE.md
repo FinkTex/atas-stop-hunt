@@ -3,8 +3,12 @@
 ATAS-Indikator zur Erkennung von Stop-Hunts / Liquidity Sweeps. Ziel-Artefakt ist eine
 .NET-DLL, die in ATAS als Indikator geladen wird.
 
-**Status:** Design abgestimmt, noch kein Code. Nächster Schritt: Spec nach
-`docs/superpowers/specs/` schreiben, dann Implementierungsplan.
+**Status:** Spec geschrieben, noch kein Code. Nächster Schritt: Implementierungsplan.
+
+> **Maßgebliches Dokument ist die Spec:**
+> [`docs/superpowers/specs/2026-08-01-stop-hunt-indicator-design.md`](docs/superpowers/specs/2026-08-01-stop-hunt-indicator-design.md)
+> Sie enthält alle konkreten Formeln, Defaults und Grenzfälle. Diese Datei hier ist die Kurzfassung —
+> bei Widersprüchen gilt die Spec.
 
 ## Sprache
 
@@ -22,7 +26,7 @@ Code-Kommentare: **Englisch**.
 | **Target Framework** | **`net10.0-windows`** — ATAS 8.0.14 ist selbst auf .NET 10 gebaut (per Reflection verifiziert) |
 | Referenz-Assemblies | `ATAS.Indicators.dll`, `ATAS.Indicators.Technical.dll`, `ATAS.DataFeedsCore.dll`, `ATAS.Types.dll`, `OFT.Rendering.dll`, `OFT.Attributes.dll`, `Utils.Common.dll` |
 | Deploy-Ziel | `%APPDATA%\ATAS\Indicators\StopHunt.dll` |
-| Zielmarkt | Futures (CME / Eurex) |
+| Zielinstrument | **NQ** (E-mini NASDAQ-100, CME), Tick 0,25 — alle Tick-Defaults sind darauf kalibriert |
 | Chart-Typen | Zeit-Charts (M1–M15) **und** Tick-/Volumen-Charts |
 
 ### Build — offener Blocker
@@ -97,8 +101,8 @@ Drei Detektoren, jeweils einzeln abschaltbar:
 | Detektor | Inhalt |
 |---|---|
 | **Swing / Equal H-L** | Fraktale (Default 2 Bars links/rechts). Swing-Extrema innerhalb der Toleranz (Default 2 Ticks) werden zu **einem** Equal-High/Low-Pool verschmolzen, mit Stärke-Bonus je Mitglied. Hauptlieferant. |
-| **Session + IB** | Asia-/London-/RTH-Range, Initial Balance (erste 60 Min RTH). Ein laufendes Session-Extrem ist beweglich und **noch kein Pool** — es friert erst mit Session-Ende ein. Zeiten konfigurierbar, Default-Satz CME in Börsenzeit. |
-| **Referenz-Level** | PDH / PDL / PDC, PWH / PWL. Statisch, billig. |
+| **Session + IB** | **Overnight High/Low (ONH/ONL)** als wichtigster Typ — für Index-Futures das meistbeachtete Session-Level. Dazu Initial Balance (erste 60 Min RTH) und RTH-Range. Ein laufendes Session-Extrem ist beweglich und **noch kein Pool** — es friert erst mit Session-Ende ein. Zeiten in Börsenzeit (CT) konfiguriert. |
+| **Referenz-Level** | PDH / PDL / PDC, PWH / PWL. Bei Index-Futures zwei Varianten: RTH-only (Default) oder inkl. Globex. |
 
 **Bewusst weggelassen:** Volume-Profile-Kanten (VAH/VAL/POC), DOM-/Iceberg-/Spoofing-Modul,
 Trade-Size-Fingerprint. Das DOM-Modul flog raus, weil ATAS kein historisches Level 2 speichert —
@@ -177,7 +181,7 @@ src/StopHunt/
     PoolRegistry.cs           aktive Pools, Merging innerhalb Toleranz, Ausaltern
     Detectors/
       SwingPoolDetector.cs        Fraktale + Equal-High/Low-Clustering
-      SessionPoolDetector.cs      Asia/London/RTH-Range, Initial Balance
+      SessionPoolDetector.cs      Overnight-Range (ONH/ONL), Initial Balance, RTH-Range
       ReferenceLevelDetector.cs   PDH/PDL/PDC, PWH/PWL
     SweepTracker.cs           Zustandsautomat je Pool
     OrderflowScorer.cs        Delta-Divergenz, Volumen-Spike, Absorption, Imbalances
