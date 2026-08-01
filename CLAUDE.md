@@ -60,12 +60,27 @@ winget install Microsoft.DotNet.SDK.10
 
 Weitere Build-Hinweise:
 
-- ATAS-Referenzen mit `<Private>false</Private>`, damit beim Deploy nur die eigene DLL kopiert wird.
-- ATAS sperrt geladene Indikator-DLLs. **Vor jedem Rebuild ATAS schließen**, sonst schlägt das
-  Kopieren fehl.
-- Die exakte ATAS-API-Oberfläche (`IndicatorCandle`, Footprint-Zugriff, `RenderContext`) ist noch
-  **nicht verifiziert**. Vor dem ersten Code die installierten DLLs per Reflection spiegeln und
-  Signaturen prüfen — nicht gegen eine vermutete API schreiben.
+- ATAS-Referenzen mit `<Private>false</Private>`.
+- ATAS sperrt geladene Indikator-DLLs. **Vor jedem Deploy ATAS schließen** — und prüfen, ob der
+  Prozess `OFT.Platform` wirklich beendet ist. Er hängt nach dem Schließen des Fensters öfter noch
+  minutenlang nach und sperrt weiter.
+- Deploy umfasst **zwei** DLLs: `StopHunt.dll` **und** `StopHunt.Core.dll`. Dass ATAS beide lädt,
+  ist am 2026-08-01 im Chart verifiziert worden.
+
+### Verifizierte API-Fallen
+
+Maßgeblich ist [`docs/atas-api-notes.md`](docs/atas-api-notes.md) — dort stehen die per Reflection
+gespiegelten Signaturen. Was der Plan falsch geraten hatte und was es wirklich ist:
+
+| Thema | Realität |
+|---|---|
+| **Preis → Bildschirmhöhe** | `ChartInfo.GetYByPrice` **existiert nicht**. Für Preis-Chart-Overlays: `ChartInfo.PriceChartContainer.GetYByPrice(price, false)`. **Nicht** `Container.GetYByValue` — das rechnet in der eigenen Panel-Skala des Indikators, die ohne Datenreihe leer ist, und zeichnet alles an den oberen Chartrand. Im Chart nachgemessen. |
+| **Bar → Bildschirmbreite** | `ChartInfo.PriceChartContainer.GetXByBarNumber(barIndex)` |
+| **Zeitzone** | `TimeZoneInfo.FindSystemTimeZoneById("America/Chicago")` wirft auf dieser Maschine. Nur die Windows-Kennung `"Central Standard Time"` funktioniert. Der Fallback ist tragend, keine Absicherung. |
+| **`DisplayNameAttribute`** | Das BCL-Attribut aus `System.ComponentModel`, kein OFT-Typ. |
+| **`RenderPen`** | Kein `IDisposable` — kein `using`. |
+| **`Container`** | Nullable, braucht Null-Prüfung in `OnRender`. |
+| **`RedrawChart`** | Nicht parameterlos, erwartet ein `RedrawArg`. Ob ein Redraw ohne Neuberechnung damit wirklich greift, ist **noch offen** — bis zur Klärung rufen auch die reinen Anzeige-Setter `RecalculateValues()`. |
 
 ---
 
