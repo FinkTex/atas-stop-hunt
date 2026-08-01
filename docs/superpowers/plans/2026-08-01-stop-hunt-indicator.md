@@ -5744,11 +5744,20 @@ In `src/StopHunt/StopHuntIndicator.cs` ergänzen:
         if (ChartInfo is null || Container is null || _bars.Count == 0)
             return;
 
+        // Verified on a live NQ chart, not assumed. ChartInfo has no GetYByPrice at all, and
+        // the indicator's own Container.GetYByValue maps a value inside the indicator's private
+        // panel scale — which is empty here, because this indicator declares no data series, so
+        // every line landed at the top of the chart. Price-panel overlays must go through
+        // PriceChartContainer. The bool second argument made no visible difference on a linear
+        // price axis (both true and false landed exactly on the close); it presumably selects
+        // linear versus logarithmic scaling, so pass false.
+        var priceContainer = ChartInfo.PriceChartContainer;
+
         var scope = new Rendering.RenderScope(
             FirstVisibleBar: Math.Max(0, FirstVisibleBarNumber),
             LastVisibleBar: Math.Min(_bars.Count - 1, LastVisibleBarNumber),
-            XOfBar: ChartInfo.GetXByBar,
-            YOfPrice: ChartInfo.GetYByPrice);
+            XOfBar: priceContainer.GetXByBarNumber,
+            YOfPrice: price => priceContainer.GetYByPrice(price, false));
 
         if (scope.FirstVisibleBar > scope.LastVisibleBar)
             return;

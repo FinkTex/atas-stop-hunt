@@ -531,3 +531,29 @@ what's actually declared on `ExtendedIndicator`/`BaseIndicator`.
     Property System.String Exchange
     Property System.Decimal TickSize
     Property System.Int32 TimeZone
+
+---
+
+## Price-to-pixel conversion — settled by manual test on a live NQ chart, 2026-08-01
+
+The plan assumed `ChartInfo.GetYByPrice(decimal)`. That member does not exist. Task 1 substituted
+the indicator's own `Container.GetYByValue(decimal)`, which compiled but was **wrong**: it maps a
+value inside the indicator's private panel scale, and an indicator that declares no data series has
+an empty scale, so every line was drawn at the very top of the chart.
+
+The probe was then rebuilt to draw all three candidates at once in distinct colours. Result reported
+by the operator: **green and blue both land exactly on the close; orange sits at the top of the
+chart.**
+
+Conclusion for the renderers:
+
+```csharp
+var priceContainer = ChartInfo.PriceChartContainer;   // IChartContainer
+int y = priceContainer.GetYByPrice(price, false);     // both bool values worked; false is fine
+int x = priceContainer.GetXByBarNumber(barIndex);
+```
+
+The second argument to `GetYByPrice` made no visible difference on a linear price axis. It most
+likely selects linear versus logarithmic scaling, so it would only matter on a log-scaled chart.
+
+**Do not use `IIndicatorContainer.GetYByValue` for price-panel overlays.**
