@@ -3,7 +3,33 @@
 ATAS-Indikator zur Erkennung von Stop-Hunts / Liquidity Sweeps. Ziel-Artefakt ist eine
 .NET-DLL, die in ATAS als Indikator geladen wird.
 
-**Status:** Spec geschrieben, noch kein Code. Nächster Schritt: Implementierungsplan.
+## Stand (Stand: 2026-08-01)
+
+**Die Fachlogik ist weitgehend gebaut und geprüft.** Branch: `feature/stop-hunt-indicator`.
+Testlage: **113 Tests grün**, Build warnungsfrei.
+
+| Aufgabe | Stand |
+|---|---|
+| 1 Werkzeugkette + ATAS-API-Sondierung | ✅ |
+| 2 Kern-Datentypen + BarBuilder | ✅ |
+| 3 `StopHuntSettings` | ✅ |
+| 4 Pool-Stärke | ✅ |
+| 5 `SwingPoolDetector` | ✅ |
+| 6 `PoolRegistry` | ✅ |
+| 7 `SessionClock` | ✅ |
+| 8 `SessionPoolDetector` | ✅ |
+| 9 `ReferenceLevelDetector` | ✅ |
+| 10 `SweepTracker` | ✅ |
+| 11 `OrderflowScorer` | in Nachkontrolle |
+| 12 `StopHuntEngine` (Verdrahtung) | offen — **hier weitermachen** |
+| 13 ATAS-Settings-Properties | ✅ |
+| 14 `OnCalculate`-Adapter | offen |
+| 15 Rendering | offen |
+| 16 Abnahme im Chart | offen, **braucht den Nutzer** |
+
+**Arbeitsweise:** Ausführung nach [`docs/superpowers/plans/2026-08-01-stop-hunt-indicator.md`](docs/superpowers/plans/2026-08-01-stop-hunt-indicator.md),
+ein Subagent je Aufgabe plus getrennte Prüfung. Fortschrittsprotokoll (nicht in Git):
+`.superpowers/sdd/2026-08-01-stop-hunt-indicator/progress.md`.
 
 > **Maßgebliches Dokument ist die Spec:**
 > [`docs/superpowers/specs/2026-08-01-stop-hunt-indicator-design.md`](docs/superpowers/specs/2026-08-01-stop-hunt-indicator-design.md)
