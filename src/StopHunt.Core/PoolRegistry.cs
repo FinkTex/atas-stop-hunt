@@ -27,7 +27,17 @@ public sealed class PoolRegistry
     }
 
     /// <summary>Adds a pool, or folds it into an existing one within merge tolerance.
-    /// Merging keeps the chart from filling with bundles of near-identical lines.</summary>
+    /// Merging keeps the chart from filling with bundles of near-identical lines.
+    ///
+    /// <para><b>Load-bearing invariant:</b> only <see cref="LiquidityPool.IsActive"/> pools are
+    /// ever considered as merge targets or evicted here. A pool with a sweep in progress
+    /// (tracked by <c>SweepTracker</c> as an armed pool) is always <see cref="PoolState.Consumed"/>
+    /// by the time this runs — the engine calls <see cref="MarkConsumed"/> for every newly-armed
+    /// pool in the same bar it arms, before <c>Add</c> can run again. Consumed pools are excluded
+    /// from the merge search, so a pool another component still holds by reference (an
+    /// <c>ArmedSweep</c>) can never be silently evicted and replaced by a merge here. Do not relax
+    /// the <c>IsActive</c> filter below without re-checking that invariant — doing so would let a
+    /// sweep in progress end up pointing at a detached object under a dead <see cref="LiquidityPool.Id"/>.</para></summary>
     public void Add(LiquidityPool pool)
     {
         ArgumentNullException.ThrowIfNull(pool);
@@ -62,6 +72,10 @@ public sealed class PoolRegistry
         {
             _pools.Remove(existing);
             _pools.Add(survivor);
+
+            // The absorbed pool is gone; drop any pending-touch bookkeeping keyed on its id so
+            // the set does not accumulate ids for pools that no longer exist.
+            _pendingTouch.Remove(absorbed.Id);
         }
     }
 

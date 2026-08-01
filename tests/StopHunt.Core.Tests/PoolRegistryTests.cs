@@ -172,6 +172,28 @@ public class PoolRegistryTests
         Assert.Equal(1, registry.ActivePools[0].TouchCount);
     }
 
+    [Fact]
+    public void DepartingLessThanTwiceToleranceDoesNotCountTheTouchYet()
+    {
+        // Tolerance is 8 ticks x 0.25 = 2.00 points, so the 2x threshold sits at 4.00.
+        // A departure of 3.00 clears the 1x tolerance but not the 2x threshold: a naive
+        // implementation using `distance > tolerance` would wrongly score this as a touch.
+        var registry = new PoolRegistry(new StopHuntSettings());
+        registry.Add(Pool(20000m, PoolSide.BuySide));
+
+        // Approach: high within tolerance (2.00) but below the level.
+        registry.OnBar(BarBuilder.Create().Bar(19999m, 19995m).Build()[0], 1);
+        // Depart 3.00 points: past 1x tolerance (2.00), short of the 2x threshold (4.00).
+        registry.OnBar(BarBuilder.Create().Bar(19997m, 19996m).Build()[0], 2);
+
+        Assert.Equal(1, registry.ActivePools[0].TouchCount);
+
+        // Depart further, past the 2x threshold: the pending touch is still live and now scores.
+        registry.OnBar(BarBuilder.Create().Bar(19995m, 19994m).Build()[0], 3);
+
+        Assert.Equal(2, registry.ActivePools[0].TouchCount);
+    }
+
     // ---- Prominence ----
 
     [Fact]
