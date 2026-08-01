@@ -48,8 +48,9 @@ rund 930 (Overnight) bis 1380 (Handelstag) Bars später. `PoolRegistry.RemoveSta
 **Warum kein Test das findet:** Alle 150 Testszenarien umfassen 11–20 Bars innerhalb einer Session.
 Der Defekt braucht mehrere hundert Bars Abstand.
 
-**Vorgesehene Korrektur** (war zum Sitzungsende in Arbeit auf `wt/task-12`, Stand unbekannt —
-**prüfen, ob sie im Zweig schon enthalten ist**):
+**Korrektur ist geschrieben** — Commit `52c6cd9` auf `wt/task-12`, 151 Tests grün, Build sauber.
+**Aber sie ist noch nicht geprüft und nicht gemerged.** Nächster Schritt ist genau das: Review des
+Bereichs `6274d41..52c6cd9`, dann mergen. Inhalt der Korrektur:
 
 - `LiquidityPool` bekommt zusätzlich `PublishedBarIndex`.
 - `PoolRegistry.Add` nimmt einen Bar-Index entgegen und setzt ihn; die drei Aufrufstellen im Engine
@@ -62,8 +63,9 @@ Der Defekt braucht mehrere hundert Bars Abstand.
 ### 2. Zweig- und Arbeitskopien-Zustand
 
 - Arbeitszweig: **`feature/stop-hunt-indicator`**, zuletzt `cc0b1bd`, **135 Tests grün**.
-- **`wt/task-12` ist NICHT gemerged** — enthält `StopHuntEngine.cs` (Commit `6274d41`, 150 Tests) plus
-  ggf. die Korrektur aus Punkt 1. Erst prüfen, dann mergen.
+- **`wt/task-12` ist NICHT gemerged.** Enthält zwei Commits: `6274d41` (Engine-Verdrahtung, bereits
+  geprüft und freigegeben) und `52c6cd9` (die Korrektur aus Punkt 1, **noch ungeprüft**), zusammen
+  151 Tests grün. Arbeitskopie: `../atas-sh-wt/task-12`.
 - Alle anderen `wt/*`-Zweige sind gemerged und können samt Arbeitskopien unter
   `../atas-sh-wt/` entfernt werden (`git worktree remove`, dann `git branch -d`).
 
