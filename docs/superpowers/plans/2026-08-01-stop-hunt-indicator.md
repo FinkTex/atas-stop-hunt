@@ -5486,4 +5486,416 @@ whole engine state on every tick."
 
 ---
 
-**Der Plan wird in Teilen geschrieben.** Tasks 15–16 folgen im nächsten Schritt.
+### Task 15: Rendering
+
+Pool-Linien, Sweep-Zonen und Marker. Die Renderer bekommen Koordinaten-Umrechner als Delegates statt der ATAS-Chart-Objekte — dadurch bleiben sie kurz, lesbar und unabhängig davon, wie ATAS Bars auf Pixel abbildet.
+
+**Vor dieser Aufgabe `docs/atas-api-notes.md` lesen.** Die Zeichen-Methoden von `RenderContext` sind der Teil der API, bei dem die Namen am ehesten abweichen.
+
+**Files:**
+- Create: `src/StopHunt/Rendering/RenderScope.cs`
+- Create: `src/StopHunt/Rendering/PoolLineRenderer.cs`
+- Create: `src/StopHunt/Rendering/SweepRenderer.cs`
+- Modify: `src/StopHunt/StopHuntIndicator.cs` (`OnRender`)
+
+**Interfaces:**
+- Consumes: `LiquidityPool`, `SweepEvent`, `StopHuntSettings`, ATAS `RenderContext`
+- Produces: `PoolLineRenderer.Draw(...)` und `SweepRenderer.Draw(...)`, beide vom `OnRender` des Indikators aufgerufen.
+
+- [ ] **Step 1: `RenderScope` schreiben**
+
+`src/StopHunt/Rendering/RenderScope.cs`:
+
+```csharp
+using System.Drawing;
+
+namespace StopHunt.Rendering;
+
+/// <summary>
+/// What the renderers need to know about the visible chart, expressed without ATAS types.
+/// Coordinate conversion arrives as delegates so the drawing code stays independent of
+/// how the platform maps bars and prices onto pixels.
+/// </summary>
+internal sealed record RenderScope(
+    int FirstVisibleBar,
+    int LastVisibleBar,
+    int Left,
+    int Right,
+    Func<int, int> XOfBar,
+    Func<decimal, int> YOfPrice)
+{
+    /// <summary>Clamps a bar index into the visible range so a line that starts off-screen
+    /// still reaches the edge instead of being dropped.</summary>
+    public int ClampedX(int bar)
+        => XOfBar(Math.Clamp(bar, FirstVisibleBar, LastVisibleBar));
+
+    public bool IsVisible(int fromBar, int toBar)
+        => toBar >= FirstVisibleBar && fromBar <= LastVisibleBar;
+
+    public static Color WithAlpha(Color color, int alpha)
+        => Color.FromArgb(Math.Clamp(alpha, 0, 255), color.R, color.G, color.B);
+}
+```
+
+- [ ] **Step 2: `PoolLineRenderer` schreiben**
+
+`src/StopHunt/Rendering/PoolLineRenderer.cs`:
+
+```csharp
+using System.Drawing;
+using OFT.Rendering.Context;
+using OFT.Rendering.Tools;
+using StopHunt.Core;
+
+namespace StopHunt.Rendering;
+
+/// <summary>
+/// Draws one horizontal line per pool from the bar that formed it.
+///
+/// Opacity and thickness follow strength, so strong pools read at a glance and weak ones
+/// stay in the background. Consumed pools are kept on the chart, dashed and faded, rather
+/// than removed - the point is to see that liquidity was harvested there.
+/// </summary>
+internal static class PoolLineRenderer
+{
+    private const int MinAlpha = 60;
+    private const int MaxAlpha = 235;
+    private const int ConsumedAlpha = 55;
+
+    public static void Draw(
+        RenderContext context,
+        RenderScope scope,
+        IReadOnlyList<LiquidityPool> pools,
+        StopHuntSettings settings,
+        Color buySide,
+        Color sellSide)
+    {
+        foreach (var pool in pools)
+        {
+            var lastBar = pool.State == PoolState.Consumed
+                ? pool.ConsumedBarIndex + settings.ConsumedPoolVisibleBars
+                : scope.LastVisibleBar;
+
+            if (!scope.IsVisible(pool.CreatedBarIndex, lastBar))
+                continue;
+
+            var baseColor = pool.Side == PoolSide.BuySide ? buySide : sellSide;
+            var strength = (double)Math.Clamp(pool.Strength, 0m, 10m) / 10d;
+
+            var color = pool.State == PoolState.Consumed
+                ? RenderScope.WithAlpha(Color.Gray, ConsumedAlpha)
+                : RenderScope.WithAlpha(baseColor, (int)(MinAlpha + strength * (MaxAlpha - MinAlpha)));
+
+            var width = settings.PoolLineMinWidth
+                        + (int)Math.Round(strength * (settings.PoolLineMaxWidth - settings.PoolLineMinWidth));
+
+            using var pen = new RenderPen(color, Math.Max(1, width))
+            {
+                DashStyle = pool.State == PoolState.Consumed
+                    ? System.Drawing.Drawing2D.DashStyle.Dash
+                    : System.Drawing.Drawing2D.DashStyle.Solid
+            };
+
+            var y = scope.YOfPrice(pool.Price);
+            context.DrawLine(pen, scope.ClampedX(pool.CreatedBarIndex), y, scope.ClampedX(lastBar), y);
+        }
+    }
+}
+```
+
+- [ ] **Step 3: `SweepRenderer` schreiben**
+
+`src/StopHunt/Rendering/SweepRenderer.cs`:
+
+```csharp
+using System.Drawing;
+using OFT.Rendering.Context;
+using OFT.Rendering.Tools;
+using StopHunt.Core;
+
+namespace StopHunt.Rendering;
+
+/// <summary>
+/// Draws the harvest zone and the confirmation marker for each sweep, plus dimmed
+/// hollow markers for penetrations that are still running.
+/// </summary>
+internal static class SweepRenderer
+{
+    private const int ZoneAlpha = 45;
+    private const int ArmedAlpha = 90;
+    private const int MarkerHalfWidth = 6;
+    private const int MarkerHeight = 10;
+    private const int MarkerGap = 4;
+
+    public static void Draw(
+        RenderContext context,
+        RenderScope scope,
+        IReadOnlyList<SweepEvent> events,
+        IReadOnlyList<LiquidityPool> provisionalArmed,
+        StopHuntSettings settings,
+        Color buySide,
+        Color sellSide)
+    {
+        foreach (var sweep in events)
+        {
+            // MinScore is a display filter only: the event stays recorded, so lowering
+            // the filter again brings it back without recalculating anything.
+            if (sweep.Score < settings.MinScore)
+                continue;
+
+            if (!scope.IsVisible(sweep.ArmBarIndex, sweep.ConfirmBarIndex))
+                continue;
+
+            var color = sweep.Side == PoolSide.BuySide ? buySide : sellSide;
+
+            if (settings.ShowSweepZones)
+                DrawZone(context, scope, sweep, color);
+
+            if (settings.ShowMarkers)
+                DrawMarker(context, scope, sweep, color, settings);
+        }
+
+        if (!settings.ShowArmedMarkers)
+            return;
+
+        foreach (var pool in provisionalArmed)
+        {
+            var color = pool.Side == PoolSide.BuySide ? buySide : sellSide;
+            DrawArmedMarker(context, scope, pool, color);
+        }
+    }
+
+    /// <summary>The rectangle from the pool level out to the extreme of the penetration:
+    /// the area in which the stops were collected.</summary>
+    private static void DrawZone(RenderContext context, RenderScope scope, SweepEvent sweep, Color color)
+    {
+        var left = scope.ClampedX(sweep.ArmBarIndex);
+        var right = scope.ClampedX(sweep.ConfirmBarIndex);
+        var yLevel = scope.YOfPrice(sweep.Pool.Price);
+        var yExtreme = scope.YOfPrice(sweep.ExtremePrice);
+
+        var rect = Rectangle.FromLTRB(
+            Math.Min(left, right),
+            Math.Min(yLevel, yExtreme),
+            Math.Max(left, right) + 1,
+            Math.Max(yLevel, yExtreme) + 1);
+
+        if (rect.Width <= 0 || rect.Height <= 0)
+            return;
+
+        context.FillRectangle(RenderScope.WithAlpha(color, ZoneAlpha), rect);
+    }
+
+    private static void DrawMarker(
+        RenderContext context, RenderScope scope, SweepEvent sweep, Color color, StopHuntSettings settings)
+    {
+        var x = scope.ClampedX(sweep.ConfirmBarIndex);
+        var y = scope.YOfPrice(sweep.Pool.Price);
+        var pointsDown = sweep.Side == PoolSide.BuySide;
+
+        // Intensity tracks the score, so a weak hunt whispers and a strong one shouts.
+        var alpha = 80 + (int)(Math.Clamp(sweep.Score, 0d, 10d) / 10d * 175d);
+        context.FillPolygon(RenderScope.WithAlpha(color, alpha), Triangle(x, y, pointsDown));
+
+        if (!settings.ShowScoreLabel)
+            return;
+
+        var labelY = pointsDown ? y + MarkerHeight + MarkerGap : y - MarkerHeight - MarkerGap - 12;
+        using var font = new RenderFont("Arial", 9);
+        context.DrawString(sweep.Score.ToString("0.#"), font, color, x - MarkerHalfWidth, labelY);
+    }
+
+    /// <summary>Hollow and dimmed: this penetration has not returned yet and may turn out
+    /// to be a genuine breakout, in which case the marker disappears again.</summary>
+    private static void DrawArmedMarker(
+        RenderContext context, RenderScope scope, LiquidityPool pool, Color color)
+    {
+        var x = scope.ClampedX(scope.LastVisibleBar);
+        var y = scope.YOfPrice(pool.Price);
+
+        using var pen = new RenderPen(RenderScope.WithAlpha(color, ArmedAlpha), 1);
+        context.DrawPolygon(pen, Triangle(x, y, pool.Side == PoolSide.BuySide));
+    }
+
+    private static Point[] Triangle(int x, int y, bool pointsDown)
+    {
+        var tip = pointsDown ? y + MarkerHeight : y - MarkerHeight;
+        var baseY = pointsDown ? y + MarkerGap : y - MarkerGap;
+
+        return
+        [
+            new Point(x, tip),
+            new Point(x - MarkerHalfWidth, baseY),
+            new Point(x + MarkerHalfWidth, baseY)
+        ];
+    }
+}
+```
+
+- [ ] **Step 4: `OnRender` im Indikator verdrahten**
+
+In `src/StopHunt/StopHuntIndicator.cs` ergänzen:
+
+```csharp
+    protected override void OnRender(RenderContext context, DrawingLayouts layout)
+    {
+        if (ChartInfo is null || Container is null || _bars.Count == 0)
+            return;
+
+        var scope = new Rendering.RenderScope(
+            FirstVisibleBar: Math.Max(0, FirstVisibleBarNumber),
+            LastVisibleBar: Math.Min(_bars.Count - 1, LastVisibleBarNumber),
+            Left: Container.Region.Left,
+            Right: Container.Region.Right,
+            XOfBar: ChartInfo.GetXByBar,
+            YOfPrice: ChartInfo.GetYByPrice);
+
+        if (scope.FirstVisibleBar > scope.LastVisibleBar)
+            return;
+
+        var buySide = ToDrawingColor(BuySideColor);
+        var sellSide = ToDrawingColor(SellSideColor);
+
+        if (_settings.ShowPoolLines)
+            Rendering.PoolLineRenderer.Draw(context, scope, _engine.Pools, _settings, buySide, sellSide);
+
+        Rendering.SweepRenderer.Draw(
+            context, scope, _engine.Events, _provisionalArmed, _settings, buySide, sellSide);
+    }
+
+    private static System.Drawing.Color ToDrawingColor(System.Windows.Media.Color color)
+        => System.Drawing.Color.FromArgb(color.A, color.R, color.G, color.B);
+```
+
+- [ ] **Step 5: Bauen**
+
+Run: `dotnet build`
+Expected: Build erfolgreich.
+
+Schlägt es an `FillPolygon`, `DrawPolygon`, `GetXByBar`, `GetYByPrice`, `FirstVisibleBarNumber` oder `RenderPen.DashStyle` fehl: die Notizen aus Task 1 heranziehen und die Aufrufe anpassen. Fehlt eine Polygon-Methode ganz, den Marker aus drei `DrawLine`-Aufrufen zusammensetzen.
+
+- [ ] **Step 6: Tests laufen lassen**
+
+Run: `dotnet test`
+Expected: PASS, unverändert — Rendering ist nicht unit-getestet, die Abnahme erfolgt visuell in Task 16.
+
+- [ ] **Step 7: Commit**
+
+```bash
+git add -A
+git commit -m "Add pool line and sweep rendering
+
+Renderers receive coordinate conversion as delegates rather than ATAS chart
+objects, which keeps the drawing code short and independent of how the platform
+maps bars and prices onto pixels.
+
+Consumed pools stay on the chart dashed and faded instead of disappearing, so it
+stays visible that liquidity was harvested at that level. Armed markers are hollow
+because that penetration may still turn out to be a genuine breakout."
+```
+
+---
+
+### Task 16: Deploy und Abnahme im Chart
+
+Die Aufgaben davor beweisen, dass die Logik stimmt. Diese beweist, dass sie im echten Chart auch sichtbar wird — das kann kein Unit-Test.
+
+**Files:**
+- Modify: `CLAUDE.md` (Status, Bekanntes)
+- Create: `docs/verification-notes.md`
+
+**Interfaces:**
+- Consumes: alles
+- Produces: ein in ATAS laufender Indikator und ein Abnahmeprotokoll.
+
+- [ ] **Step 1: Release bauen und deployen**
+
+ATAS schließen, dann:
+
+```powershell
+./deploy.ps1
+```
+
+Expected: `deployed StopHunt.dll` und `deployed StopHunt.Core.dll`.
+
+- [ ] **Step 2: Auf einem NQ-Chart laden**
+
+ATAS starten, NQ-Chart öffnen (M5, mindestens zwei Handelstage Historie), Indikator „Stop Hunt" hinzufügen.
+
+Expected: Der Indikator lädt ohne Fehler, im Log unter `%APPDATA%\ATAS\Logs` steht keine Exception.
+
+- [ ] **Step 3: Pool-Linien prüfen**
+
+Sichtprüfung gegen den Chart:
+
+- Liegen Linien auf sichtbaren Doppel-Hochs und Doppel-Tiefs?
+- Ist die Overnight-Range korrekt abgegrenzt? **Das ist der schärfste Test der Zeitzonen-Logik.** Liegen ONH/ONL um Stunden verschoben, stimmt die UTC-Annahme aus Task 14 nicht — dann `ToUtc` korrigieren, nicht die `SessionClock`.
+- Sind starke Pools sichtbar kräftiger gezeichnet als schwache?
+- Bleiben verbrauchte Pools gestrichelt stehen?
+
+- [ ] **Step 4: Einen Sweep manuell gegenprüfen**
+
+Einen markierten Hunt heraussuchen und im Chart nachvollziehen:
+
+- Ist der Preis tatsächlich durch das Level gehandelt?
+- Ist er innerhalb des eingestellten Fensters zurückgekommen?
+- Deckt die Sweep-Zone den Docht ab?
+- Wirkt der Score plausibel gegenüber dem, was der Footprint zeigt?
+
+- [ ] **Step 5: Settings-Änderung ohne Neuladen prüfen**
+
+`Return Window (seconds)` von 300 auf 60 stellen und den Dialog bestätigen.
+
+Expected: Der Chart aktualisiert sich sofort, ohne dass der Indikator neu hinzugefügt werden muss, und es verschwinden Events. Zurück auf 300 bringt sie wieder.
+
+**Passiert nichts, ist die Kernanforderung aus der Spec verletzt** — dann prüfen, ob `RecalculateValues()` in den Settern wirklich greift.
+
+- [ ] **Step 6: `MinScore` als reinen Anzeigefilter prüfen**
+
+`Min Score to Display` auf 8 stellen, dann zurück auf 0.
+
+Expected: Marker verschwinden und kommen vollständig zurück, ohne dass der Chart neu berechnet wird.
+
+- [ ] **Step 7: Verhalten auf einem Tick-Chart prüfen**
+
+Denselben Indikator auf einen NQ-Tick- oder Volumen-Chart legen.
+
+Expected: Sweeps werden weiterhin erkannt. Das Rückkehrfenster misst in Sekunden, muss hier also unverändert funktionieren — der Grund, warum es nicht in Bars gemessen wird.
+
+- [ ] **Step 8: Abnahmeprotokoll schreiben**
+
+`docs/verification-notes.md` anlegen mit dem Ergebnis jedes Schritts, den tatsächlich beobachteten Werten und allem, was nachjustiert werden sollte. Das ist die Grundlage für die Kalibrierung an echten Charts.
+
+- [ ] **Step 9: `CLAUDE.md` aktualisieren**
+
+Den Status von „Spec geschrieben, noch kein Code" auf den tatsächlichen Stand ändern, den SDK-Blocker entfernen, sofern erledigt, und die in Task 1 verifizierten API-Erkenntnisse eintragen.
+
+- [ ] **Step 10: Commit**
+
+```bash
+git add -A
+git commit -m "Verify the indicator on live NQ charts
+
+Records what was checked in the platform: pool placement against visible equal
+highs and lows, overnight range boundaries as the sharpest test of the timezone
+handling, settings taking effect without a chart reload, and MinScore behaving as
+a pure display filter.
+
+Also confirms the seconds-based return window works unchanged on tick charts,
+which is the reason it is not measured in bars."
+```
+
+---
+
+## Selbstprüfung des Plans
+
+**Spec-Abdeckung.** Jeder Abschnitt der Spec hat eine Aufgabe: Domänenmodell → 2, Settings → 3 und 13, Pool-Stärke → 4, die drei Detektoren → 5, 8, 9, Registry → 6, Zeitzonen → 7, Zustandsautomat → 10, Metriken und Score → 11, Datenfluss → 12, Adapter → 14, Darstellung → 15, Abnahme → 16.
+
+**Zwei bewusste Abweichungen von der Spec**, beide in der jeweiligen Aufgabe begründet:
+
+1. **Zwei Projekte statt einem** (Task 1). Der Compiler erzwingt damit die Regel „keine ATAS-Typen in Core", statt sie der Disziplin zu überlassen. Preis: zwei DLLs im Deploy. Task 1 prüft als Allererstes, ob ATAS das lädt — schlägt das fehl, fällt die Architektur auf ein Projekt zurück, bevor irgendetwas darauf aufbaut.
+2. **`VolumeRatio` misst pro Bar statt in Summe** (Task 11). Die Spec-Formel verglich eine Mehr-Bar-Summe mit einem Ein-Bar-Durchschnitt, wodurch ein länger dauernder Sweep allein durch seine Dauer wie ein Volumen-Spike ausgesehen hätte. Task 11 enthält die Spec-Korrektur als ersten Schritt.
+
+**Eine bewusste Einschränkung gegenüber der Vereinbarung** (Task 14): Bestätigung erfolgt beim Bar-Schluss, nicht intrabar. Der `Armed`-Zustand bleibt echtzeitfähig über eine zustandsfreie Vorschau. Volle Intrabar-Bestätigung hätte Snapshot und Rollback des Engine-Zustands je Tick erfordert.
+
+**Typ-Konsistenz.** `Bar`, `PriceLevel`, `LiquidityPool`, `SweepGeometry`, `SweepTrackerResult`, `OrderflowMetrics`, `SweepEvent` und `StopHuntSettings` werden je genau einmal definiert und danach unverändert verwendet. `TicksToPrice` und `PriceToTicks` sind die einzigen Umrechnungen zwischen Ticks und Preis.
