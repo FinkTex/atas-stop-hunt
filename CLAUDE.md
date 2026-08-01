@@ -13,7 +13,9 @@ ATAS-Indikator zur Erkennung von Stop-Hunts / Liquidity Sweeps. Ziel-Artefakt is
 ## Sprache
 
 Konversation mit dem Nutzer: **Deutsch**. Code, Bezeichner, Commit-Messages und
-Code-Kommentare: **Englisch**.
+Code-Kommentare: **Englisch**. Auch die **Beschriftungen im ATAS-Einstellungsdialog sind englisch**
+(ATAS' eigene Oberfläche ist englisch, Fachbegriffe wie Sweep/Reclaim/Absorption haben keine guten
+deutschen Entsprechungen).
 
 ---
 
@@ -200,9 +202,13 @@ den Footprint-Daten den Score → fertiges `SweepEvent` in die Event-Liste → R
 Abhängigkeiten laufen strikt in eine Richtung: Detektoren kennen die Registry nicht, die Registry
 kennt den Tracker nicht, die Renderer kennen nur fertige Events.
 
-### Settings-Gruppen
+### Settings
 
-`Module` · `Pools` · `Sessions` · `Sweep` · `Score` · `Darstellung`
+Gruppen: `Modules` · `Pools` · `Sessions` · `Sweep` · `Score` · `Display`
+
+**Harte Regel:** Jeder Parameter aus der Spec muss im ATAS-Dialog änderbar sein. Keine festverdrahtete
+Zahl in der Logik — ein Wert, der nur im Quelltext steht, ist ein Fehler. Setter rufen
+`RecalculateValues()`, damit Änderungen ohne Chart-Neuladen greifen.
 
 ### Konventionen
 

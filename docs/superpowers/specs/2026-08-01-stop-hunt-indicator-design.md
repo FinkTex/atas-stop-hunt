@@ -384,7 +384,10 @@ Fehler und muss in den Settings nachgezogen werden.
 Daraus folgen vier konkrete Implementierungsanforderungen:
 
 1. **Öffentliche Properties mit `[Display]`-Attribut**, mit `GroupName` (die sechs Gruppen unten),
-   `Name` und `Order` für eine stabile, lesbare Reihenfolge im Dialog.
+   `Name` und `Order` für eine stabile, lesbare Reihenfolge im Dialog. **Beschriftungen auf
+   Englisch** — ATAS' eigene Oberfläche ist englisch, und die Fachbegriffe (Sweep, Reclaim,
+   Absorption) haben keine brauchbaren deutschen Entsprechungen. Auch die Gruppennamen sind
+   englisch: `Modules`, `Pools`, `Sessions`, `Sweep`, `Score`, `Display`.
 2. **Sofortige Wirkung.** Jeder Setter ruft `RecalculateValues()` auf, damit eine Änderung direkt im
    Chart sichtbar wird — ohne Chart-Neuladen und ohne Indikator neu hinzuzufügen. Das ist der
    Unterschied zwischen brauchbarem Kalibrieren und Frust.
