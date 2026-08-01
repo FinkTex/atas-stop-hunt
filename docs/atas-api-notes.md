@@ -572,3 +572,45 @@ confirms at least one of them is a property rather than a field or a local. `Fir
 which is where the coordinate conversions turned out to live). Whoever implements the renderers should
 let the compiler settle it and record the answer here, rather than assuming the plan guessed the
 receiver correctly — it guessed wrong for `GetYByPrice`.
+---
+
+## Additions from Task 13 (2026-08-01): RedrawChart, DrawAbovePrice, RecalculateValues
+
+Found while writing `StopHuntIndicator.cs`, which needed a redraw-only call for
+display-only settings (e.g. `MinScore`, the `Show*` toggles) so a settings change
+doesn't force a full re-run of detection just to hide a marker. The plan assumed a
+parameterless `RedrawChart()`; that doesn't exist. Verified with the same
+`MetadataLoadContext` technique as the rest of this file, via a temporary addition to
+`tools/ApiProbe/Program.cs` that was reverted afterward (no permanent change to that
+tool) — so this section is the only record of these findings.
+
+**Verified (reflection-confirmed shape, not executed):**
+
+- `ExtendedIndicator.RedrawChart(RedrawArg)` — takes a mandatory `RedrawArg`, no
+  parameterless overload and no other overload of `RedrawChart` exists on
+  `ExtendedIndicator` or anywhere in its base chain.
+- `ATAS.Indicators.RedrawArg` — reference type, one constructor:
+  `RedrawArg(System.Drawing.Rectangle region)`. Two public, publicly-settable
+  properties: `RedrawRegion` (`System.Drawing.Rectangle`) and `ForceRedraw` (`bool`).
+- `ExtendedIndicator.RecalculateValues()` — parameterless, exactly as the plan assumed.
+  No changes needed at any call site for this one.
+- `ExtendedIndicator.DrawAbovePrice` — `bool`, public getter and setter. Exists exactly
+  as the plan's constructor code assumed (`DrawAbovePrice = false;`).
+
+**Unverified / inferred — flagging explicitly so it isn't mistaken for a tested fact:**
+
+- What `ForceRedraw = true` actually does at runtime, and whether `Rectangle.Empty`
+  combined with it produces a full repaint (as opposed to, say, no-op on an empty
+  region). Reflection only gives shape, never behavior — this was never executed
+  inside a running ATAS instance. Until confirmed, `StopHuntIndicator` does **not**
+  use `RedrawChart` at all: every settings property, including the display-only ones,
+  calls `RecalculateValues()`. The reasoning (from code review during Task 13): a
+  wasted recalculation per toggle is a negligible cost, whereas a display toggle that
+  silently stops updating the chart (if the `RedrawChart` guess were wrong) would look
+  to the user like a broken indicator with no way to tell it apart from a bad setting.
+- Task 16 (manual verification in the ATAS platform) is the place to actually load the
+  indicator, flip a `Show*` checkbox, and confirm whether `RedrawChart(new
+  RedrawArg(Rectangle.Empty) { ForceRedraw = true })` repaints the chart. If it does,
+  swapping the display-only setters from `RecalculateValues()` to that call becomes a
+  safe, verified optimization for whichever task touches `StopHuntIndicator.cs` next.
+>>>>>>> wt/task-13
