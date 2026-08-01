@@ -282,7 +282,7 @@ namespace StopHunt;
 /// <summary>
 /// Throwaway probe. Proves three things at once: the build works, ATAS loads a
 /// two-assembly indicator, and the render pipeline reaches the chart.
-/// Deleted in Task 12.
+/// Deleted in Task 13.
 /// </summary>
 [DisplayName("StopHunt Probe")]
 public class ProbeIndicator : Indicator

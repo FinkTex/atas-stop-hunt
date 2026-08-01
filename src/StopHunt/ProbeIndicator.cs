@@ -2,6 +2,7 @@ using System.ComponentModel;
 using ATAS.Indicators;
 using OFT.Rendering.Context;
 using OFT.Rendering.Tools;
+using StopHunt.Core;
 using System.Drawing;
 
 namespace StopHunt;
@@ -9,7 +10,7 @@ namespace StopHunt;
 /// <summary>
 /// Throwaway probe. Proves three things at once: the build works, ATAS loads a
 /// two-assembly indicator, and the render pipeline reaches the chart.
-/// Deleted in Task 12.
+/// Deleted in Task 13.
 /// </summary>
 /// <remarks>
 /// Corrections versus the plan's assumed API, found via reflection (see
@@ -52,8 +53,8 @@ public class ProbeIndicator : Indicator
         var pen = new RenderPen(Color.Orange, 2);
         context.DrawLine(pen, Container.Region.Left, y, Container.Region.Right, y);
 
-        // Proves StopHunt.Core resolved at runtime, not just at compile time.
-        context.DrawString("StopHunt loaded", new RenderFont("Arial", 12), Color.Orange,
+        // Draw enum name from StopHunt.Core to prove both assemblies resolved at runtime.
+        context.DrawString(nameof(PoolSide), new RenderFont("Arial", 12), Color.Orange,
                            Container.Region.Left + 10, Container.Region.Top + 10);
     }
 }
