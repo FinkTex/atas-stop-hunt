@@ -49,14 +49,44 @@ public class ProbeIndicator : Indicator
         if (_lastClose == 0m || Container is null)
             return;
 
-        var y = Container.GetYByValue(_lastClose);
-        var pen = new RenderPen(Color.Orange, 2);
-        context.DrawLine(pen, Container.Region.Left, y, Container.Region.Right, y);
+        var left = Container.Region.Left;
+        var right = Container.Region.Right;
+        var font = new RenderFont("Arial", 11);
+
+        // Manual verification showed Container.GetYByValue puts the line at the very top of the
+        // chart rather than on the price. That method maps a value inside the indicator's OWN
+        // panel scale, and this indicator declares no data series, so its scale is empty. The
+        // price panel needs IChartContainer.GetYByPrice instead - but the meaning of its second
+        // argument is not documented and reflection cannot reveal it.
+        //
+        // So draw all three candidates at once and let the operator report which one lands on
+        // the price. One round trip instead of three. The winner becomes the conversion used by
+        // the real renderers; the losers and this whole file are deleted afterwards.
+        DrawCandidate(context, Color.Orange, left, right,
+                      Container.GetYByValue(_lastClose), "1 orange: Container.GetYByValue", font);
+
+        var priceContainer = ChartInfo?.PriceChartContainer;
+        if (priceContainer is not null)
+        {
+            DrawCandidate(context, Color.LimeGreen, left, right,
+                          priceContainer.GetYByPrice(_lastClose, false),
+                          "2 green: GetYByPrice(price, false)", font);
+
+            DrawCandidate(context, Color.DeepSkyBlue, left, right,
+                          priceContainer.GetYByPrice(_lastClose, true),
+                          "3 blue: GetYByPrice(price, true)", font);
+        }
 
         // typeof(PoolSide) forces runtime type resolution and assembly load. If StopHunt.Core.dll
         // is missing, this line will throw. Seeing the assembly name on screen is proof both loaded.
-        context.DrawString(typeof(PoolSide).Assembly.GetName().Name ?? "unknown",
-                           new RenderFont("Arial", 12), Color.Orange,
-                           Container.Region.Left + 10, Container.Region.Top + 10);
+        context.DrawString($"{typeof(PoolSide).Assembly.GetName().Name ?? "unknown"} | close {_lastClose}",
+                           font, Color.White, left + 10, Container.Region.Top + 10);
+    }
+
+    private static void DrawCandidate(
+        RenderContext context, Color color, int left, int right, int y, string label, RenderFont font)
+    {
+        context.DrawLine(new RenderPen(color, 2), left, y, right, y);
+        context.DrawString(label, font, color, left + 10, y - 16);
     }
 }
