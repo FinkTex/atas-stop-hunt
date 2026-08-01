@@ -86,14 +86,14 @@ public sealed class StopHuntEngine
         // so the bars between the pivot and now never traded through it.
         if (_settings.EnableSwingPools)
             foreach (var pool in _swings.OnBar(bars, barIndex))
-                _registry.Add(pool);
+                _registry.Add(pool, barIndex);
 
         if (_settings.EnableSessionPools)
             foreach (var pool in _sessions.OnBar(bar))
-                _registry.Add(pool);
+                _registry.Add(pool, barIndex);
 
         if (_settings.EnableReferenceLevels)
             foreach (var pool in _references.OnBar(bar))
-                _registry.Add(pool);
+                _registry.Add(pool, barIndex);
     }
 }

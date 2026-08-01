@@ -30,8 +30,8 @@ public class PoolRegistryTests
         // Merge tolerance 12 ticks x 0.25 = 3.00 points.
         var registry = new PoolRegistry(new StopHuntSettings());
 
-        registry.Add(Pool(20000m, id: 1));
-        registry.Add(Pool(20002m, id: 2));
+        registry.Add(Pool(20000m, id: 1), 0);
+        registry.Add(Pool(20002m, id: 2), 0);
 
         Assert.Single(registry.ActivePools);
     }
@@ -41,8 +41,8 @@ public class PoolRegistryTests
     {
         var registry = new PoolRegistry(new StopHuntSettings());
 
-        registry.Add(Pool(20000m, id: 1));
-        registry.Add(Pool(20010m, id: 2));
+        registry.Add(Pool(20000m, id: 1), 0);
+        registry.Add(Pool(20010m, id: 2), 0);
 
         Assert.Equal(2, registry.ActivePools.Count);
     }
@@ -52,8 +52,8 @@ public class PoolRegistryTests
     {
         var registry = new PoolRegistry(new StopHuntSettings());
 
-        registry.Add(Pool(20000m, PoolSide.BuySide, id: 1));
-        registry.Add(Pool(20000m, PoolSide.SellSide, id: 2));
+        registry.Add(Pool(20000m, PoolSide.BuySide, id: 1), 0);
+        registry.Add(Pool(20000m, PoolSide.SellSide, id: 2), 0);
 
         Assert.Equal(2, registry.ActivePools.Count);
     }
@@ -63,8 +63,8 @@ public class PoolRegistryTests
     {
         var registry = new PoolRegistry(new StopHuntSettings());
 
-        registry.Add(Pool(20000m, PoolSide.BuySide, id: 1));
-        registry.Add(Pool(20002m, PoolSide.BuySide, id: 2));
+        registry.Add(Pool(20000m, PoolSide.BuySide, id: 1), 0);
+        registry.Add(Pool(20002m, PoolSide.BuySide, id: 2), 0);
 
         Assert.Equal(20002m, registry.ActivePools[0].Price);
     }
@@ -74,8 +74,8 @@ public class PoolRegistryTests
     {
         var registry = new PoolRegistry(new StopHuntSettings());
 
-        registry.Add(Pool(20000m, PoolSide.SellSide, id: 1));
-        registry.Add(Pool(19998m, PoolSide.SellSide, id: 2));
+        registry.Add(Pool(20000m, PoolSide.SellSide, id: 1), 0);
+        registry.Add(Pool(19998m, PoolSide.SellSide, id: 2), 0);
 
         Assert.Equal(19998m, registry.ActivePools[0].Price);
     }
@@ -85,8 +85,8 @@ public class PoolRegistryTests
     {
         var registry = new PoolRegistry(new StopHuntSettings());
 
-        registry.Add(Pool(20000m, type: PoolType.SingleSwing, id: 1));
-        registry.Add(Pool(20001m, type: PoolType.OvernightHighLow, id: 2));
+        registry.Add(Pool(20000m, type: PoolType.SingleSwing, id: 1), 0);
+        registry.Add(Pool(20001m, type: PoolType.OvernightHighLow, id: 2), 0);
 
         Assert.Equal(PoolType.OvernightHighLow, registry.ActivePools[0].Type);
     }
@@ -96,8 +96,8 @@ public class PoolRegistryTests
     {
         var registry = new PoolRegistry(new StopHuntSettings());
 
-        registry.Add(Pool(20000m, id: 1, touches: 2));
-        registry.Add(Pool(20001m, id: 2, touches: 3));
+        registry.Add(Pool(20000m, id: 1, touches: 2), 0);
+        registry.Add(Pool(20001m, id: 2, touches: 3), 0);
 
         Assert.Equal(5, registry.ActivePools[0].TouchCount);
     }
@@ -107,8 +107,8 @@ public class PoolRegistryTests
     {
         var registry = new PoolRegistry(new StopHuntSettings());
 
-        registry.Add(Pool(20000m, id: 1, createdBar: 50));
-        registry.Add(Pool(20001m, id: 2, createdBar: 10));
+        registry.Add(Pool(20000m, id: 1, createdBar: 50), 0);
+        registry.Add(Pool(20001m, id: 2, createdBar: 10), 0);
 
         Assert.Equal(10, registry.ActivePools[0].CreatedBarIndex);
     }
@@ -120,10 +120,10 @@ public class PoolRegistryTests
         // not a revival of the one whose liquidity is already gone.
         var registry = new PoolRegistry(new StopHuntSettings());
         var old = Pool(20000m, id: 1);
-        registry.Add(old);
+        registry.Add(old, 0);
         registry.MarkConsumed(old, barIndex: 5);
 
-        registry.Add(Pool(20001m, id: 2));
+        registry.Add(Pool(20001m, id: 2), 0);
 
         Assert.Single(registry.ActivePools);
         Assert.Equal(2, registry.ActivePools[0].Id);
@@ -137,7 +137,7 @@ public class PoolRegistryTests
     {
         var settings = new StopHuntSettings();
         var registry = new PoolRegistry(settings);
-        registry.Add(Pool(20000m, PoolSide.BuySide));
+        registry.Add(Pool(20000m, PoolSide.BuySide), 0);
 
         // Approach: high within tolerance (2.00) but below the level.
         registry.OnBar(BarBuilder.Create().Bar(19999m, 19995m).Build()[0], 1);
@@ -153,7 +153,7 @@ public class PoolRegistryTests
         // The hysteresis exists precisely for this: without it, chop at the level
         // would make every pool look heavily defended.
         var registry = new PoolRegistry(new StopHuntSettings());
-        registry.Add(Pool(20000m, PoolSide.BuySide));
+        registry.Add(Pool(20000m, PoolSide.BuySide), 0);
 
         for (var i = 1; i <= 10; i++)
             registry.OnBar(BarBuilder.Create().Bar(19999m, 19998m).Build()[0], i);
@@ -165,7 +165,7 @@ public class PoolRegistryTests
     public void LeavingWithoutApproachingDoesNotCount()
     {
         var registry = new PoolRegistry(new StopHuntSettings());
-        registry.Add(Pool(20000m, PoolSide.BuySide));
+        registry.Add(Pool(20000m, PoolSide.BuySide), 0);
 
         registry.OnBar(BarBuilder.Create().Bar(19950m, 19940m).Build()[0], 1);
 
@@ -179,7 +179,7 @@ public class PoolRegistryTests
         // A departure of 3.00 clears the 1x tolerance but not the 2x threshold: a naive
         // implementation using `distance > tolerance` would wrongly score this as a touch.
         var registry = new PoolRegistry(new StopHuntSettings());
-        registry.Add(Pool(20000m, PoolSide.BuySide));
+        registry.Add(Pool(20000m, PoolSide.BuySide), 0);
 
         // Approach: high within tolerance (2.00) but below the level.
         registry.OnBar(BarBuilder.Create().Bar(19999m, 19995m).Build()[0], 1);
@@ -200,7 +200,7 @@ public class PoolRegistryTests
     public void ProminenceTracksHowFarPriceTravelledAwayFromABuySidePool()
     {
         var registry = new PoolRegistry(new StopHuntSettings());
-        registry.Add(Pool(20000m, PoolSide.BuySide));
+        registry.Add(Pool(20000m, PoolSide.BuySide), 0);
 
         registry.OnBar(BarBuilder.Create().Bar(19990m, 19980m).Build()[0], 1);
 
@@ -212,7 +212,7 @@ public class PoolRegistryTests
     public void ProminenceOnlyEverGrows()
     {
         var registry = new PoolRegistry(new StopHuntSettings());
-        registry.Add(Pool(20000m, PoolSide.BuySide));
+        registry.Add(Pool(20000m, PoolSide.BuySide), 0);
 
         registry.OnBar(BarBuilder.Create().Bar(19990m, 19980m).Build()[0], 1);
         registry.OnBar(BarBuilder.Create().Bar(19999m, 19998m).Build()[0], 2);
@@ -224,7 +224,7 @@ public class PoolRegistryTests
     public void ProminenceTracksUpwardTravelForASellSidePool()
     {
         var registry = new PoolRegistry(new StopHuntSettings());
-        registry.Add(Pool(20000m, PoolSide.SellSide));
+        registry.Add(Pool(20000m, PoolSide.SellSide), 0);
 
         registry.OnBar(BarBuilder.Create().Bar(20020m, 20010m).Build()[0], 1);
 
@@ -238,11 +238,30 @@ public class PoolRegistryTests
     {
         var settings = new StopHuntSettings { MaxPoolAgeBars = 10 };
         var registry = new PoolRegistry(settings);
-        registry.Add(Pool(20000m, createdBar: 0));
+        registry.Add(Pool(20000m, createdBar: 0), 0);
 
         registry.OnBar(BarBuilder.Create().Bar(20000m, 19999m).Build()[0], 11);
 
         Assert.Empty(registry.AllPools);
+    }
+
+    [Fact]
+    public void APoolPublishedLongAfterItFormedSurvivesItsPublicationBar()
+    {
+        // Session and reference-level pools only publish when their period closes -- a PDH
+        // can form at bar 0 and not enter the registry until bar 1380. Ageing must measure
+        // staleness from when the pool was published (this Add call), not from when its
+        // level formed (CreatedBarIndex): against the old CreatedBarIndex-based eviction,
+        // barIndex(500) - createdBar(0) = 500 > MaxPoolAgeBars(10) would have dropped this
+        // pool on the very bar it arrived.
+        var settings = new StopHuntSettings { MaxPoolAgeBars = 10 };
+        var registry = new PoolRegistry(settings);
+
+        registry.Add(Pool(20000m, createdBar: 0), 500);
+
+        registry.OnBar(BarBuilder.Create().Bar(20000m, 19999m).Build()[0], 500);
+
+        Assert.Single(registry.AllPools);
     }
 
     [Fact]
@@ -251,7 +270,7 @@ public class PoolRegistryTests
         var settings = new StopHuntSettings { ConsumedPoolVisibleBars = 5 };
         var registry = new PoolRegistry(settings);
         var pool = Pool(20000m);
-        registry.Add(pool);
+        registry.Add(pool, 0);
         registry.MarkConsumed(pool, barIndex: 10);
 
         registry.OnBar(BarBuilder.Create().Bar(20000m, 19999m).Build()[0], 14);
@@ -268,7 +287,7 @@ public class PoolRegistryTests
     public void StrengthIsRefreshedEachBar()
     {
         var registry = new PoolRegistry(new StopHuntSettings());
-        registry.Add(Pool(20000m, type: PoolType.EqualHighLow));
+        registry.Add(Pool(20000m, type: PoolType.EqualHighLow), 0);
 
         Assert.Equal(0m, registry.ActivePools[0].Strength);
 
@@ -281,7 +300,7 @@ public class PoolRegistryTests
     public void ResetClearsEverything()
     {
         var registry = new PoolRegistry(new StopHuntSettings());
-        registry.Add(Pool(20000m));
+        registry.Add(Pool(20000m), 0);
 
         registry.Reset();
 

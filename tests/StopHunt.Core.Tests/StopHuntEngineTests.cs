@@ -207,15 +207,20 @@ public class StopHuntEngineTests
         Assert.Equal(0m, engine.Events[0].Orderflow.TrappedVolume);
     }
 
-    /// <summary>Pins the invariant documented on <see cref="PoolRegistry.Add"/>: the engine
-    /// must call <c>MarkConsumed</c> on a pool in the same bar it arms, before another bar's
-    /// <c>Add</c> can run. This is what makes it safe for <c>Add</c> to only ever consider
-    /// active pools as merge targets — a pool with a sweep in progress is never active, so it
-    /// can never be evicted out from under the <see cref="ArmedSweep"/> that <c>SweepTracker</c>
-    /// still holds a reference to. Drop the <c>MarkConsumed</c> call and every other test in
-    /// this file still passes; this is the one that would catch it.</summary>
+    /// <summary>Pins the invariant documented on <see cref="PoolRegistry.Add"/>: a pool must
+    /// already be <see cref="PoolState.Consumed"/> before the next bar is processed, not
+    /// merely by the time a full run finishes. <see cref="TheSweptPoolIsMarkedConsumed"/>,
+    /// <see cref="ABreakoutStillConsumesTheLiquidity"/> and
+    /// <see cref="APenetrationThatNeverReturnsIsABreakoutNotAHunt"/> also assert consumption,
+    /// but only after the whole sequence has run to completion or expiry — each of those would
+    /// still pass even if <c>MarkConsumed</c> ran late (say, only once the sweep confirms).
+    /// This test is the one that pins the timing itself, by stopping mid-run right after the
+    /// arming bar: consumption must land in that same bar, which is what protects the pool
+    /// from a merge in a later bar's <c>Add</c> call before <c>SweepTracker</c> is done with
+    /// it. (Note: this test observes the timing directly; it does not itself construct a
+    /// scenario where a later <c>Add</c> would attempt a merge at this pool's price.)</summary>
     [Fact]
-    public void ArmingConsumesThePoolInTheSameBar_BeforeAnyLaterAddCanEvictIt()
+    public void ArmingConsumesThePoolBeforeTheNextBarIsProcessed()
     {
         var bars = EqualHighsThenSweep();
         var engine = new StopHuntEngine(new StopHuntSettings());
