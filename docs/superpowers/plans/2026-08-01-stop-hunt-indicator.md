@@ -5181,4 +5181,309 @@ Removes the probe indicator, which has served its purpose."
 
 ---
 
-**Der Plan wird in Teilen geschrieben.** Tasks 14–16 folgen im nächsten Schritt.
+### Task 14: `OnCalculate`-Adapter
+
+Übersetzt `IndicatorCandle` in `Core.Bar` und treibt den Engine.
+
+**Die Entscheidung, die hier fällt.** ATAS ruft `OnCalculate` für die laufende Bar bei jedem Tick erneut auf. Würde der Engine diese Bar jedes Mal verarbeiten, zählte er Berührungen mehrfach und feuerte Events wiederholt. Der Engine verarbeitet deshalb **nur abgeschlossene Bars**.
+
+Damit die vereinbarte Zweistufigkeit trotzdem in Echtzeit funktioniert, bekommt der Engine eine **zustandsfreie Vorschau**: `GetProvisionalArmed` prüft die laufende Bar gegen die aktiven Pools, ohne irgendetwas zu verändern. Ergebnis:
+
+- **Armed** erscheint sofort beim Durchstich, intrabar — die Frühwarnung, wie besprochen.
+- **Confirmed** erscheint beim Schluss der Bar, die den Reclaim vollzieht.
+
+Ein voll intrabar bestätigtes Signal hätte einen Snapshot-und-Rollback des gesamten Engine-Zustands je Tick erfordert. Das ist die einzige spürbare Abweichung von der Spec und bewusst gewählt.
+
+**Files:**
+- Modify: `src/StopHunt.Core/StopHuntEngine.cs` (Vorschau ergänzen)
+- Modify: `src/StopHunt/StopHuntIndicator.cs` (`OnCalculate`, Bar-Konvertierung)
+- Create: `tests/StopHunt.Core.Tests/ProvisionalArmedTests.cs`
+
+**Interfaces:**
+- Consumes: `StopHuntEngine`, `Bar`, `PriceLevel`, ATAS `IndicatorCandle`
+- Produces: `IReadOnlyList<LiquidityPool> StopHuntEngine.GetProvisionalArmed(Bar formingBar)` und einen lauffähigen Indikator, dessen `_engine` von Task 15 gezeichnet wird.
+
+- [ ] **Step 1: Failing tests für die Vorschau schreiben**
+
+`tests/StopHunt.Core.Tests/ProvisionalArmedTests.cs`:
+
+```csharp
+using StopHunt.Core;
+using Xunit;
+
+namespace StopHunt.Core.Tests;
+
+public class ProvisionalArmedTests
+{
+    /// <summary>Two equal highs at 20000 with padding, no sweep yet.</summary>
+    private static IReadOnlyList<Bar> EqualHighs()
+        => BarBuilder.Create()
+            .Bar(19990m, 19980m).Bar(19992m, 19985m)
+            .Bar(20000m, 19990m)
+            .Bar(19992m, 19985m).Bar(19991m, 19984m)
+            .Bar(20000m, 19990m)
+            .Bar(19992m, 19985m).Bar(19991m, 19984m)
+            .Build();
+
+    private static StopHuntEngine EngineWithPools()
+    {
+        var bars = EqualHighs();
+        var engine = new StopHuntEngine(new StopHuntSettings());
+        for (var i = 0; i < bars.Count; i++) engine.ProcessBar(bars, i);
+        return engine;
+    }
+
+    private static Bar FormingBar(decimal high, decimal low)
+        => new(99, new DateTime(2026, 1, 5, 1, 0, 0, DateTimeKind.Utc),
+               new DateTime(2026, 1, 5, 1, 1, 0, DateTimeKind.Utc),
+               (high + low) / 2m, high, low, (high + low) / 2m, 100m, []);
+
+    [Fact]
+    public void ReportsAPoolThePriceIsCurrentlyThrough()
+    {
+        var engine = EngineWithPools();
+
+        var armed = engine.GetProvisionalArmed(FormingBar(20003m, 19995m));
+
+        Assert.Single(armed);
+        Assert.Equal(20000m, armed[0].Price);
+    }
+
+    [Fact]
+    public void ReportsNothingWhilePriceStaysBelowTheLevel()
+    {
+        var engine = EngineWithPools();
+
+        Assert.Empty(engine.GetProvisionalArmed(FormingBar(19999m, 19990m)));
+    }
+
+    [Fact]
+    public void RespectsTheMinimumPenetration()
+    {
+        var engine = EngineWithPools();
+
+        // 0.25 above the level is one tick, below the 2-tick minimum.
+        Assert.Empty(engine.GetProvisionalArmed(FormingBar(20000.25m, 19995m)));
+        Assert.Single(engine.GetProvisionalArmed(FormingBar(20000.50m, 19995m)));
+    }
+
+    [Fact]
+    public void ThePreviewChangesNoState()
+    {
+        // The whole point: this runs on every tick, so it must be free of side effects.
+        var engine = EngineWithPools();
+        var poolsBefore = engine.Pools.Select(p => (p.Id, p.State, p.TouchCount)).ToList();
+
+        engine.GetProvisionalArmed(FormingBar(20003m, 19995m));
+        engine.GetProvisionalArmed(FormingBar(20005m, 19995m));
+
+        Assert.Empty(engine.Events);
+        Assert.Empty(engine.ArmedSweeps);
+        Assert.Equal(poolsBefore, engine.Pools.Select(p => (p.Id, p.State, p.TouchCount)).ToList());
+    }
+
+    [Fact]
+    public void DoesNotReportPoolsAlreadyBeingTracked()
+    {
+        // Once the real tracker has armed a pool, the preview must not draw a second marker.
+        var bars = EqualHighs().ToList();
+        var engine = new StopHuntEngine(new StopHuntSettings());
+        for (var i = 0; i < bars.Count; i++) engine.ProcessBar(bars, i);
+
+        var sweepBar = new Bar(bars.Count, bars[^1].CloseTimeUtc, bars[^1].CloseTimeUtc.AddMinutes(1),
+                               20001m, 20003m, 19995m, 19999m, 100m, []);
+        bars.Add(sweepBar);
+        engine.ProcessBar(bars, bars.Count - 1);
+
+        Assert.Empty(engine.GetProvisionalArmed(FormingBar(20004m, 19995m)));
+    }
+
+    [Fact]
+    public void MirrorsOnTheSellSide()
+    {
+        var bars = BarBuilder.Create()
+            .Bar(20010m, 20000m).Bar(20008m, 19998m)
+            .Bar(20005m, 19990m)
+            .Bar(20008m, 19998m).Bar(20009m, 19999m)
+            .Bar(20005m, 19990m)
+            .Bar(20008m, 19998m).Bar(20009m, 19999m)
+            .Build();
+
+        var engine = new StopHuntEngine(new StopHuntSettings());
+        for (var i = 0; i < bars.Count; i++) engine.ProcessBar(bars, i);
+
+        var armed = engine.GetProvisionalArmed(FormingBar(20000m, 19989m));
+
+        Assert.Single(armed);
+        Assert.Equal(PoolSide.SellSide, armed[0].Side);
+    }
+}
+```
+
+- [ ] **Step 2: Tests laufen lassen, Fehlschlag bestätigen**
+
+Run: `dotnet test tests/StopHunt.Core.Tests --filter ProvisionalArmedTests`
+Expected: FAIL — `GetProvisionalArmed` existiert nicht.
+
+- [ ] **Step 3: Vorschau im Engine ergänzen**
+
+In `src/StopHunt.Core/StopHuntEngine.cs` diese Methode hinzufügen:
+
+```csharp
+    /// <summary>
+    /// Which pools the still-forming bar is currently trading through. Pure: it changes
+    /// nothing, because ATAS calls into the indicator on every tick and the engine must
+    /// only ever consume a bar once it is closed.
+    ///
+    /// This is what makes the armed stage a real-time early warning rather than something
+    /// that appears a bar late.
+    /// </summary>
+    public IReadOnlyList<LiquidityPool> GetProvisionalArmed(Bar formingBar)
+    {
+        ArgumentNullException.ThrowIfNull(formingBar);
+
+        var minPenetration = _settings.TicksToPrice(_settings.MinPenetrationTicks);
+        var alreadyTracked = _tracker.ArmedSweeps.Select(a => a.Pool.Id).ToHashSet();
+
+        return _registry.ActivePools
+            .Where(pool => !alreadyTracked.Contains(pool.Id))
+            .Where(pool => pool.Side == PoolSide.BuySide
+                ? formingBar.High >= pool.Price + minPenetration
+                : formingBar.Low <= pool.Price - minPenetration)
+            .ToList();
+    }
+```
+
+- [ ] **Step 4: Tests laufen lassen und grün bestätigen**
+
+Run: `dotnet test tests/StopHunt.Core.Tests --filter ProvisionalArmedTests`
+Expected: PASS, 6 Tests.
+
+- [ ] **Step 5: `OnCalculate` im Indikator implementieren**
+
+In `src/StopHunt/StopHuntIndicator.cs` die Felder und den Platzhalter-`OnCalculate` ersetzen:
+
+```csharp
+    private readonly StopHuntSettings _settings = new();
+    private readonly List<Core.Bar> _bars = [];
+
+    private StopHuntEngine _engine = null!;
+    private int _processedUpTo = -1;
+
+    /// <summary>Pools the forming bar is trading through right now. Rebuilt every tick,
+    /// read by the renderer for the dimmed armed markers.</summary>
+    private IReadOnlyList<LiquidityPool> _provisionalArmed = [];
+```
+
+```csharp
+    protected override void OnInitialize()
+    {
+        ResetState();
+    }
+
+    private void ResetState()
+    {
+        _settings.TickSize = InstrumentInfo?.TickSize ?? 0.25m;
+        _engine = new StopHuntEngine(_settings);
+        _bars.Clear();
+        _processedUpTo = -1;
+        _provisionalArmed = [];
+    }
+
+    protected override void OnCalculate(int bar, decimal value)
+    {
+        // Bar 0 arriving again means ATAS restarted the calculation (settings changed,
+        // history reloaded). Everything downstream must start from a clean slate.
+        if (bar == 0)
+            ResetState();
+
+        SyncBars(bar);
+
+        // Only closed bars are fed to the engine. ATAS re-invokes this for the forming
+        // bar on every tick, and consuming it repeatedly would double-count touches and
+        // re-fire events.
+        while (_processedUpTo < bar - 1)
+        {
+            _processedUpTo++;
+            _engine.ProcessBar(_bars, _processedUpTo);
+        }
+
+        _provisionalArmed = _engine.GetProvisionalArmed(_bars[bar]);
+    }
+
+    /// <summary>Keeps the POCO bar list in step with the chart, refreshing the forming bar
+    /// in place as it develops.</summary>
+    private void SyncBars(int bar)
+    {
+        while (_bars.Count <= bar)
+            _bars.Add(ToBar(_bars.Count));
+
+        _bars[bar] = ToBar(bar);
+    }
+
+    /// <summary>The single point in the project where an ATAS type becomes a domain type.</summary>
+    private Core.Bar ToBar(int index)
+    {
+        var candle = GetCandle(index);
+
+        var levels = candle.GetAllPriceLevels()
+            .Select(level => new PriceLevel(level.Price, level.Bid, level.Ask))
+            .OrderBy(level => level.Price)
+            .ToList();
+
+        return new Core.Bar(
+            Index: index,
+            OpenTimeUtc: ToUtc(candle.Time),
+            CloseTimeUtc: ToUtc(candle.LastTime),
+            Open: candle.Open,
+            High: candle.High,
+            Low: candle.Low,
+            Close: candle.Close,
+            Volume: candle.Volume,
+            Levels: levels);
+    }
+
+    /// <summary>Session logic works in UTC and converts to exchange time itself, so
+    /// timestamps must arrive as genuine UTC rather than unlabelled local time.</summary>
+    private static DateTime ToUtc(DateTime value) => value.Kind switch
+    {
+        DateTimeKind.Utc => value,
+        DateTimeKind.Local => value.ToUniversalTime(),
+        _ => DateTime.SpecifyKind(value, DateTimeKind.Utc)
+    };
+```
+
+- [ ] **Step 6: Zeitstempel gegen die API-Notizen prüfen**
+
+`docs/atas-api-notes.md` aufschlagen und klären, ob `IndicatorCandle.Time` und `LastTime` UTC oder Chart-Zeit liefern und ob `PriceVolumeInfo` die Volumina wirklich als `Bid`/`Ask` benennt.
+
+**Das ist der wichtigste Prüfpunkt der Aufgabe.** Liefert ATAS Chart-Zeit statt UTC, verschieben sich sämtliche Session-Grenzen — die Overnight-Range wäre systematisch falsch und der Fehler fiele erst bei der Sichtprüfung im Chart auf. Stimmt es nicht, `ToUtc` entsprechend korrigieren, nicht die `SessionClock`.
+
+- [ ] **Step 7: Bauen und Tests laufen lassen**
+
+Run: `dotnet build`
+Expected: Build erfolgreich.
+
+Run: `dotnet test`
+Expected: PASS, alle Tests.
+
+- [ ] **Step 8: Commit**
+
+```bash
+git add -A
+git commit -m "Feed the engine from OnCalculate
+
+ATAS re-invokes OnCalculate for the forming bar on every tick, so the engine only
+ever consumes closed bars - otherwise touches would be counted repeatedly and
+events would re-fire.
+
+To keep the armed stage a real-time early warning rather than something that shows
+up a bar late, the engine gained GetProvisionalArmed: a pure check of the forming
+bar against the active pools that mutates nothing. Confirmation still happens on
+bar close; full intrabar confirmation would need a snapshot and rollback of the
+whole engine state on every tick."
+```
+
+---
+
+**Der Plan wird in Teilen geschrieben.** Tasks 15–16 folgen im nächsten Schritt.
