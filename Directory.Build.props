@@ -1,0 +1,10 @@
+<Project>
+  <PropertyGroup>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AtasPath>C:\Program Files (x86)\ATAS Platform</AtasPath>
+    <AtasDeployPath>$(AppData)\ATAS\Indicators</AtasDeployPath>
+  </PropertyGroup>
+</Project>
