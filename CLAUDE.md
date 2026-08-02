@@ -3,29 +3,19 @@
 ATAS-Indikator zur Erkennung von Stop-Hunts / Liquidity Sweeps. Ziel-Artefakt ist eine
 .NET-DLL, die in ATAS als Indikator geladen wird.
 
-## Stand (Stand: 2026-08-02)
+## Stand (Stand: 2026-08-02, Abend)
 
-**Die Fachlogik ist gebaut und geprüft, der Indikator rechnet und zeichnet jetzt.** Branch:
-`feature/stop-hunt-indicator`. Testlage: **157 Tests grün**, Build warnungsfrei (beide DLLs).
+**Die Fachlogik ist fertig. Das Rendering wird gerade grundlegend umgebaut,** weil sich in der
+Chart-Abnahme (Aufgabe 16) ein tiefliegender Fehler zeigte, der weit über eine Kleinigkeit
+hinausging. Branch: `feature/stop-hunt-indicator`. Testlage: **157 Tests grün**, Build warnungsfrei
+(beide DLLs) — die Tests sind von diesem Fehler nicht betroffen, weil Rendering nicht unit-getestet
+wird (das war schon immer so vorgesehen, siehe „Tests" weiter unten in dieser Datei).
 
 | Aufgabe | Stand |
 |---|---|
-| 1 Werkzeugkette + ATAS-API-Sondierung | ✅ |
-| 2 Kern-Datentypen + BarBuilder | ✅ |
-| 3 `StopHuntSettings` | ✅ |
-| 4 Pool-Stärke | ✅ |
-| 5 `SwingPoolDetector` | ✅ |
-| 6 `PoolRegistry` | ✅ |
-| 7 `SessionClock` | ✅ |
-| 8 `SessionPoolDetector` | ✅ |
-| 9 `ReferenceLevelDetector` | ✅ |
-| 10 `SweepTracker` | ✅ |
-| 11 `OrderflowScorer` | ✅ |
-| 12 `StopHuntEngine` (Verdrahtung) | ✅ |
-| 13 ATAS-Settings-Properties | ✅ |
-| 14 `OnCalculate`-Adapter | ✅ |
-| 15 Rendering | ✅ |
-| 16 Abnahme im Chart | offen, **braucht den Nutzer** — **hier weitermachen** |
+| 1–14 | ✅ (unverändert, siehe vorherige Einträge) |
+| 15 Rendering | ✅ fachlich, aber **wird gerade umgebaut** (siehe Punkt 1 unten) |
+| 16 Abnahme im Chart | **läuft, hat den Umbau ausgelöst — hier weitermachen** |
 
 **Arbeitsweise:** Ausführung nach [`docs/superpowers/plans/2026-08-01-stop-hunt-indicator.md`](docs/superpowers/plans/2026-08-01-stop-hunt-indicator.md),
 ein Subagent je Aufgabe plus getrennte Prüfung. Vollständiges Protokoll aller Prüfbefunde:
@@ -35,39 +25,86 @@ ein Subagent je Aufgabe plus getrennte Prüfung. Vollständiges Protokoll aller 
 
 ## ⚠️ Beim Wiedereinstieg zuerst lesen
 
-### 1. Aller Code ist fertig — Aufgabe 15 (Rendering) ist gemerged
+### 1. Der eigentliche Grund für den Umbau: Pool-Linien und Marker zogen nicht mit dem Chart mit
 
-Pool-Linien, Sweep-Zonen und Marker zeichnen jetzt im Chart (`PoolLineRenderer`, `SweepRenderer`,
-über `OnRender` verdrahtet). Ein Prüfbefund unterwegs: der gedimmte „Armed"-Frühwarn-Marker klebte
-am rechten Rand des gerade sichtbaren Chart-Ausschnitts statt an der tatsächlich laufenden Kerze —
-das stammte aus der ursprünglichen Aufgabenvorlage, nicht aus der Umsetzung, und ist behoben und
-nachgeprüft. Details im Protokoll ab „Task 15: implemented".
+Bei der Chart-Abnahme (Aufgabe 16) hat der Nutzer über viele Runden hinweg live in ATAS getestet
+und geschraubt. Befund: Pool-Linien und Marker blieben beim Verschieben/Zoomen des Charts an ihrer
+alten Bildschirmposition „eingefroren", während die Kerzen normal weiterzogen — teilweise
+verschwanden sie beim Reinzoomen sogar ganz. Das war kein kleiner Darstellungsfehler, sondern
+betraf die Kernfunktion: ohne korrekt mitziehende Marker ist der Indikator beim Traden unbrauchbar.
 
-**Damit ist aller Code fertig.** Es bleibt nur noch Aufgabe 16 — die Prüfung im echten Chart. Das
-kann kein Test übernehmen, das brauche ich dich für.
+**Mehrstündige Fehlersuche direkt am Chart, alles dokumentiert in
+[`docs/atas-api-notes.md`](docs/atas-api-notes.md)** (Abschnitt „RenderContext-based drawing does
+not reliably track pan/zoom"). Ausprobiert und wieder verworfen: `DrawingLayouts`-Anmeldung
+erweitert, Sichtbereichs-Werte von `priceContainer` statt vom Indikator selbst gelesen, eine
+Clip-Region-Theorie (widerlegt), ein fehlender `context.Clear()`-Aufruf (**aktiv schädlich** — das
+löscht die *komplette* Chart-Fläche inklusive der Kerzen selbst, nicht nur unsere eigene Zeichnung;
+nicht wieder einbauen).
 
-### 2. Zweig- und Arbeitskopien-Zustand
+**Tatsächliche Ursache:** Rohes Pixel-Zeichnen über `RenderContext` in `OnRender` ist grundsätzlich
+der falsche Weg für Dinge, die dauerhaft an einer Kerze/einem Preis kleben sollen — ATAS' eigene
+Kerzen und von Hand gezeichnete Linien funktionieren nur deshalb tadellos, weil sie *nicht* so
+gezeichnet werden. Es gibt eine zweite, komplett getrennte native Zeichenobjekt-API (`TrendLines`
+für Linien, `AddText` für Text/Marker), bei der man ATAS nur Bar-Nummer und Preis übergibt und die
+Plattform sich selbst um Position, Pan und Zoom kümmert — derselbe Mechanismus wie bei von Hand
+gezeichneten Linien.
 
-- Arbeitszweig: **`feature/stop-hunt-indicator`**, **157 Tests grün**, Build sauber (`StopHunt.dll`
-  und `StopHunt.Core.dll`).
-- Keine `wt/*`-Arbeitszweige offen. Nur `feature/stop-hunt-indicator` und `master` existieren.
+### 2. Umbau ist implementiert, aber noch NICHT gemerged und noch NICHT live getestet
 
-### 3. Nächster Schritt — Aufgabe 16, braucht dich am Chart
+- Arbeitszweig: **`wt/rendering-rework`**, Commit **`f15c38a`**, Arbeitskopie
+  `../atas-sh-wt/rendering-rework`. Abgezweigt von `feature/stop-hunt-indicator` @ `57ae811`.
+- Build sauber, 157/157 Tests grün (unverändert — dieser Umbau betrifft nur `src/StopHunt/`, nicht
+  `StopHunt.Core`, deshalb keine Testauswirkung).
+- Was geändert wurde: `PoolLineRenderer.cs` komplett entfernt, Pool-Linien laufen jetzt über
+  `ExtendedIndicator.TrendLines` (mit `IsRay=true` bei aktiven Pools — die Linie zieht sich damit
+  von selbst bis zum aktuellen rechten Rand, ganz ohne dass der Code "die aktuelle Bar" kennen
+  muss). Marker/Score-Label laufen über `AddText`/`DrawingText`-Objekte (Dreieck-Unicode-Zeichen
+  ▲/▼/△/▽ statt gezeichnetem Polygon). Synchronisiert wird beim tatsächlichen Bar-Abschluss in
+  `OnCalculate`, nicht mehr bei jedem `OnRender`-Aufruf (der viel häufiger feuert, als sich die
+  Fachdaten ändern).
+- **Bewusst unverändert gelassen:** Die Sweep-Zonen (halbtransparente Rechtecke) haben keine native
+  Entsprechung gefunden — die laufen weiter über den alten, fehleranfälligen `RenderContext`-Weg.
+  Bekanntes, akzeptiertes Risiko für diesen Umbau, nicht mehr.
+- **Eigenständiger Fund unterwegs:** Für `AddText`-Objekte gibt es keine entdeckte Lösch-Methode und
+  keine einsehbare Liste (anders als bei `TrendLines`). Marker werden deshalb nicht wirklich entfernt,
+  sondern „blank" geschaltet (leerer Text, durchsichtige Farben) und wiederverwendet — siehe
+  Code-Kommentare in `StopHuntIndicator.cs` (`HideMarker`, `_armedMarkerObjects`).
 
-Kurz gesagt: ATAS schließen, `./deploy.ps1` laufen lassen, den Indikator „Stop Hunt" auf einen
-NQ-Chart legen und zusammen mit mir gegenprüfen, ob das, was zu sehen ist, mit dem übereinstimmt,
-was der Markt tatsächlich gemacht hat. Volles Ablaufprotokoll (Schritt für Schritt) steht in
-`.superpowers/sdd/2026-08-01-stop-hunt-indicator/task-16-brief.md`. Die zwei wichtigsten
-Prüfpunkte, weil sie am ehesten etwas Falsches sichtbar machen würden:
+### 3. Nächster Schritt — Live-Test mit dem Nutzer, DANACH Review, DANACH Merge
 
-- **Overnight-Range (ONH/ONL):** Sitzt sie zur richtigen Uhrzeit? Das ist der schärfste Test dafür,
-  ob ATAS' Zeitstempel wirklich UTC sind, wie der Code bislang annimmt (siehe Punkt 4 unten) — ist
-  sie um Stunden verschoben, muss `ToUtc` in `StopHuntIndicator.cs` korrigiert werden, nicht die
-  Session-Logik.
+Noch nichts davon ist am echten Chart bestätigt. Offene Punkte, die nur ein echter Chart klären
+kann (siehe auch Code-Kommentare und `docs/atas-api-notes.md`):
+
+1. Zieht eine `IsRay=true`-Linie beim Pan/Zoom tatsächlich sauber bis zum aktuellen Rand mit? Das
+   ist der ganze Sinn des Umbaus.
+2. Wird ein „blank" geschalteter (leerer Text, durchsichtige Farbe) `DrawingText` wirklich
+   unsichtbar, oder bleibt ein Rest-Artefakt (leerer Rahmen/Kasten) sichtbar?
+3. Landet die geratene 13-Parameter-`AddText`-Überladung wirklich an der richtigen Bar/Preis-Position
+   (der Code setzt `Bar`/`TextPrice`/`Text`/`Textcolor` sicherheitshalber nochmal explizit über die
+   echten Property-Setter — das ist ein Sicherheitsnetz, kein Beweis).
+4. `isAbovePrice` wurde geraten (rein optisch, falls falsch).
+
+**Ablauf beim nächsten Mal:** Deploy erfordert `ATAS schließen` **oder** nur den Indikator vom
+Chart entfernen (reicht auch, ATAS muss nicht komplett zu — neu entdeckt in dieser Sitzung, spart
+Zeit). Dann `wt/rendering-rework` deployen (Build+Kopieren, wie gehabt, ggf. `deploy.ps1`
+anpassen oder manuell wie in dieser Sitzung), Indikator neu hinzufügen, Pan/Zoom/Reinzoomen testen.
+Erst wenn das am echten Chart überzeugt: eine unabhängige Code-Prüfung (wie bei den anderen
+Aufgaben), dann Merge nach `feature/stop-hunt-indicator`, dann erst zurück zum normalen
+Task-16-Ablaufprotokoll unten.
+
+### 4. Der ursprüngliche Aufgabe-16-Ablaufplan (danach wieder relevant)
+
+Volles Protokoll (Schritt für Schritt) steht in
+`.superpowers/sdd/2026-08-01-stop-hunt-indicator/task-16-brief.md`. Zwei Prüfpunkte daraus bleiben
+wichtig, sobald das Rendering steht:
+
+- **Overnight-Range (ONH/ONL):** Sitzt sie zur richtigen Uhrzeit? Schärfster Test dafür, ob ATAS'
+  Zeitstempel wirklich UTC sind, wie der Code bislang annimmt — ist sie um Stunden verschoben, muss
+  `ToUtc` in `StopHuntIndicator.cs` korrigiert werden, nicht die Session-Logik.
 - **Settings ohne Neuladen:** `Return Window (seconds)` im Dialog ändern und bestätigen — der Chart
   muss sich sofort aktualisieren, ohne den Indikator neu hinzuzufügen.
 
-### 4. Offene Punkte für die Abnahme (Aufgabe 16)
+### 5. Weitere offene Punkte für die Abnahme
 
 - Prüfen, ob `RedrawChart(new RedrawArg(Rectangle.Empty){ForceRedraw=true})` den Chart wirklich neu
   zeichnet. Falls ja, können `MinScore` und die Sichtbarkeits-Schalter von `RecalculateValues()` auf
