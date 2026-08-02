@@ -613,3 +613,53 @@ tool) — so this section is the only record of these findings.
   RedrawArg(Rectangle.Empty) { ForceRedraw = true })` repaints the chart. If it does,
   swapping the display-only setters from `RecalculateValues()` to that call becomes a
   safe, verified optimization for whichever task touches `StopHuntIndicator.cs` next.
+
+---
+
+## Visible-bar range — resolved in Task 15
+
+The name-level check above left it open whether `FirstVisibleBarNumber` /
+`LastVisibleBarNumber` are declared on the indicator itself or only reachable through
+`ChartInfo.PriceChartContainer`. Re-ran `tools/ApiProbe` with a temporary block (added,
+run, then reverted — no permanent change to that tool, same pattern as the Task 13
+`RedrawChart` investigation) searching all loaded assemblies for members containing
+`VisibleBar`. Result: **both** exist, declared independently in two places:
+
+- `ATAS.Indicators.Indicator` declares its own `FirstVisibleBarNumber` (`int`, get-only),
+  `LastVisibleBarNumber` (`int`, get-only), and `VisibleBarsCount` (`int`, get-only).
+- `ATAS.Indicators.IChartContainer` (reachable via `ChartInfo.PriceChartContainer`, same
+  place the coordinate conversions live) separately declares `FirstVisibleBarNumber`,
+  `LastVisibleBarNumber`, `GetVisibleBarsCount`, and `BarsWidth`.
+
+Confirmed by compilation, not just reflection: `StopHuntIndicator.OnRender` reads the
+unqualified `FirstVisibleBarNumber` / `LastVisibleBarNumber` directly on `this` (the
+indicator instance) and the project builds with 0 warnings/errors — so the direct,
+un-prefixed form the plan assumed is correct and resolves to `Indicator`'s own
+properties. No need to go through `ChartInfo.PriceChartContainer` for this one, even
+though that type happens to expose equivalent members too.
+
+```csharp
+var scope = new Rendering.RenderScope(
+    FirstVisibleBar: Math.Max(0, FirstVisibleBarNumber),
+    LastVisibleBar: Math.Min(_bars.Count - 1, LastVisibleBarNumber),
+    XOfBar: priceContainer.GetXByBarNumber,
+    YOfPrice: price => priceContainer.GetYByPrice(price, false));
+```
+
+## RenderPen / RenderFont constructors — resolved in Task 15
+
+The raw reflection dump above (`PART 1`) lists only `Equals`/getters/setters for
+`RenderPen` and `RenderFont`, with no `.ctor` line — an artifact of the probe's original
+member filter for that section (`GetMethods`, which excludes constructors), not evidence
+that the types lack public constructors. Resolved by compilation instead: both
+
+```csharp
+var pen = new RenderPen(color, width);          // Color, float/int width
+var font = new RenderFont("Arial", 9);           // family name, size
+```
+
+compile cleanly with a plain `var` (no `using`) in `PoolLineRenderer.cs` and
+`SweepRenderer.cs`. This also settles the open question from the earlier `RenderPen`
+entry above: `RenderFont` likewise does not require (and does not support) `using var` —
+the compiler accepted the plain form, consistent with `RenderPen` not implementing
+`IDisposable`.

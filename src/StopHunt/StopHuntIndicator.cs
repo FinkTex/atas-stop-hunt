@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.ComponentModel.DataAnnotations;
 using ATAS.Indicators;
+using OFT.Rendering.Context;
 using StopHunt.Core;
 
 namespace StopHunt;
@@ -541,4 +542,33 @@ public class StopHuntIndicator : Indicator
         DateTimeKind.Local => value.ToUniversalTime(),
         _ => DateTime.SpecifyKind(value, DateTimeKind.Utc)
     };
+
+    protected override void OnRender(RenderContext context, DrawingLayouts layout)
+    {
+        if (ChartInfo is null || Container is null || _bars.Count == 0)
+            return;
+
+        var priceContainer = ChartInfo.PriceChartContainer;
+
+        var scope = new Rendering.RenderScope(
+            FirstVisibleBar: Math.Max(0, FirstVisibleBarNumber),
+            LastVisibleBar: Math.Min(_bars.Count - 1, LastVisibleBarNumber),
+            XOfBar: priceContainer.GetXByBarNumber,
+            YOfPrice: price => priceContainer.GetYByPrice(price, false));
+
+        if (scope.FirstVisibleBar > scope.LastVisibleBar)
+            return;
+
+        var buySide = ToDrawingColor(BuySideColor);
+        var sellSide = ToDrawingColor(SellSideColor);
+
+        if (_settings.ShowPoolLines)
+            Rendering.PoolLineRenderer.Draw(context, scope, _engine.Pools, _settings, buySide, sellSide);
+
+        Rendering.SweepRenderer.Draw(
+            context, scope, _engine.Events, _provisionalArmed, _bars.Count - 1, _settings, buySide, sellSide);
+    }
+
+    private static System.Drawing.Color ToDrawingColor(System.Windows.Media.Color color)
+        => System.Drawing.Color.FromArgb(color.A, color.R, color.G, color.B);
 }
