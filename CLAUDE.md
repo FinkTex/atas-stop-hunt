@@ -121,16 +121,12 @@ deutschen Entsprechungen).
 | Zielinstrument | **NQ** (E-mini NASDAQ-100, CME), Tick 0,25 — alle Tick-Defaults sind darauf kalibriert |
 | Chart-Typen | Zeit-Charts (M1–M15) **und** Tick-/Volumen-Charts |
 
-### Build — offener Blocker
+### Build
 
-Auf dieser Maschine ist **kein .NET SDK installiert**, nur die Runtimes 7.0.0 / 8.0.3 / 10.0.3.
-Vor dem ersten Build nötig:
+.NET 10 SDK ist installiert (`dotnet --list-sdks` zeigt `10.0.302`), Build und Tests laufen auf
+dieser Maschine ohne weitere Einrichtung.
 
-```
-winget install Microsoft.DotNet.SDK.10
-```
-
-Weitere Build-Hinweise:
+Build-Hinweise:
 
 - ATAS-Referenzen mit `<Private>false</Private>`.
 - ATAS sperrt geladene Indikator-DLLs. **Vor jedem Deploy ATAS schließen** — und prüfen, ob der
