@@ -1,6 +1,9 @@
 using System.ComponentModel;
 using System.ComponentModel.DataAnnotations;
+using System.Drawing;
+using System.Drawing.Drawing2D;
 using ATAS.Indicators;
+using ATAS.Indicators.Drawing;
 using OFT.Rendering.Context;
 using StopHunt.Core;
 
@@ -29,10 +32,34 @@ public class StopHuntIndicator : Indicator
     /// read by the renderer for the dimmed armed markers.</summary>
     private IReadOnlyList<LiquidityPool> _provisionalArmed = [];
 
-    // TEMPORARY diagnostic (Task 16 live-testing investigation) - remove once the
-    // pan/zoom freeze is confirmed fixed. Proves whether OnRender is even being invoked
-    // during a pure pan/zoom, independent of every coordinate/scope calculation above.
-    private int _onRenderCallCount;
+    // ------------------------------------------------------------------------------
+    // Native drawing objects (see docs/atas-api-notes.md, "RenderContext-based drawing
+    // does not reliably track pan/zoom"). Pool lines and markers are now TrendLine/
+    // DrawingText objects that ATAS itself repositions every frame, instead of raw
+    // RenderContext pixel calls recomputed in OnRender. They are synced from OnCalculate,
+    // where the underlying domain state (_engine.Pools / _engine.Events / _provisionalArmed)
+    // actually changes - not from OnRender, which fires far more often than that.
+    // ------------------------------------------------------------------------------
+
+    /// <summary>One TrendLine per live pool, keyed by LiquidityPool.Id. TrendLines is a
+    /// real, mutable, ATAS-owned list (ExtendedIndicator.TrendLines), so entries can be
+    /// truly removed - unlike the AddText-based markers below.</summary>
+    private readonly Dictionary<int, TrendLine> _poolLineObjects = [];
+
+    /// <summary>One DrawingText per confirmed sweep that was actually shown (ShowMarkers
+    /// on, score above MinScore). _engine.Events only ever grows, so this only ever grows
+    /// too; _syncedEventCount is the separate cursor into _engine.Events that decides which
+    /// events are "new" - the two are not index-aligned, since filtered-out events never
+    /// get an object at all.</summary>
+    private readonly List<DrawingText> _confirmedMarkerObjects = [];
+    private int _syncedEventCount;
+
+    /// <summary>Pooled slots for the armed-preview triangles. _provisionalArmed is replaced
+    /// wholesale every tick (not additive like Events), but AddText has no discovered
+    /// removal path at all (see docs/atas-api-notes.md) - no exposed list, no Remove method.
+    /// So slots are never destroyed, only blanked and reused: the pool grows to the highest
+    /// number of simultaneously-armed pools ever seen in one tick and stays there.</summary>
+    private readonly List<DrawingText> _armedMarkerObjects = [];
 
     public StopHuntIndicator() : base(true)
     {
@@ -492,6 +519,47 @@ public class StopHuntIndicator : Indicator
         _bars.Clear();
         _processedUpTo = -1;
         _provisionalArmed = [];
+        _syncedEventCount = 0;
+
+        // Bar 0 arriving again means the whole calculation restarted (settings changed,
+        // history reloaded) and _engine above was just replaced - but TrendLines and every
+        // DrawingText object belong to this ATAS indicator instance, not to _engine, and
+        // are NOT cleared by any of that. Without this, every ResetState would leave the
+        // previous run's objects on the chart forever and pile a fresh, duplicate set on
+        // top as bars replay.
+        foreach (var line in _poolLineObjects.Values)
+        {
+            TrendLines.Remove(line);
+            line.Pen.Dispose();
+        }
+        _poolLineObjects.Clear();
+
+        // AddText's objects have no discovered removal path at all (no exposed list, no
+        // Remove method - see docs/atas-api-notes.md). Blanking (empty text, fully
+        // transparent colors) is the best available substitute for "remove".
+        //
+        // Confirmed markers: nothing will ever revisit an old object again after this -
+        // a future SweepEvent at the same bar/pool is a different event - so blank them
+        // and drop the references; any marker still needed gets a brand new object as
+        // bars replay.
+        foreach (var marker in _confirmedMarkerObjects)
+            HideMarker(marker);
+        _confirmedMarkerObjects.Clear();
+
+        // Armed-marker slots are deliberately NOT cleared: SyncArmedMarkers blanks and
+        // reuses them every tick regardless, and RecalculateValues (hence ResetState) can
+        // fire repeatedly while the user is dragging a settings slider - dropping the pool
+        // here would mean re-creating a fresh batch of objects on every single one of those.
+        foreach (var marker in _armedMarkerObjects)
+            HideMarker(marker);
+    }
+
+    private static void HideMarker(DrawingText marker)
+    {
+        marker.Text = string.Empty;
+        marker.Textcolor = Color.Transparent;
+        marker.Outlinecolor = Color.Transparent;
+        marker.FillColor = Color.Transparent;
     }
 
     protected override void OnCalculate(int bar, decimal value)
@@ -506,13 +574,243 @@ public class StopHuntIndicator : Indicator
         // Only closed bars are fed to the engine. ATAS re-invokes this for the forming
         // bar on every tick, and consuming it repeatedly would double-count touches and
         // re-fire events.
+        var processedNewBar = false;
         while (_processedUpTo < bar - 1)
         {
             _processedUpTo++;
             _engine.ProcessBar(_bars, _processedUpTo);
+            processedNewBar = true;
         }
 
+        // Pool lines and confirmed markers reflect state that only changes when a bar
+        // actually closes - syncing them on every tick (OnCalculate fires on every one)
+        // would be pure waste, recomputing pens/colors for data that has not moved.
+        if (processedNewBar)
+        {
+            SyncPoolLines();
+            SyncConfirmedMarkers();
+        }
+
+        // The armed preview is different: it reflects the still-forming bar and is
+        // genuinely live, so it has to resync on every tick regardless.
         _provisionalArmed = _engine.GetProvisionalArmed(_bars[bar]);
+        SyncArmedMarkers(bar);
+    }
+
+    // ===================== Native rendering sync =====================
+
+    private const int PoolLineMinAlpha = 60;
+    private const int PoolLineMaxAlpha = 235;
+    private const int PoolLineConsumedAlpha = 55;
+
+    /// <summary>Adds/updates a TrendLine per live pool and drops the ones for pools the
+    /// registry has aged out (or removes all of them if pool lines are switched off).
+    /// Ported from the old PoolLineRenderer's opacity/width-by-strength formula.</summary>
+    private void SyncPoolLines()
+    {
+        var buySide = ToDrawingColor(BuySideColor);
+        var sellSide = ToDrawingColor(SellSideColor);
+        var seenPoolIds = new HashSet<int>();
+
+        if (_settings.ShowPoolLines)
+        {
+            foreach (var pool in _engine.Pools)
+            {
+                seenPoolIds.Add(pool.Id);
+
+                if (!_poolLineObjects.TryGetValue(pool.Id, out var line))
+                {
+                    line = new TrendLine(pool.CreatedBarIndex, pool.Price, pool.CreatedBarIndex + 1, pool.Price,
+                        new Pen(Color.Gray, 1));
+                    _poolLineObjects[pool.Id] = line;
+                    TrendLines.Add(line);
+                }
+
+                UpdatePoolLine(line, pool, buySide, sellSide);
+            }
+        }
+
+        List<int>? stale = null;
+        foreach (var id in _poolLineObjects.Keys)
+            if (!seenPoolIds.Contains(id))
+                (stale ??= []).Add(id);
+
+        if (stale is null)
+            return;
+
+        foreach (var id in stale)
+        {
+            var line = _poolLineObjects[id];
+            TrendLines.Remove(line);
+            line.Pen.Dispose();
+            _poolLineObjects.Remove(id);
+        }
+    }
+
+    /// <summary>Mutates the line's existing Pen in place (Color/Width/DashStyle are all
+    /// settable) rather than allocating a new one every sync: System.Drawing.Pen is a real
+    /// IDisposable GDI object, unlike the old RenderPen, and this is called once per closed
+    /// bar per pool for as long as the pool lives - a fresh Pen every time would be a slow
+    /// GDI handle leak over a long session.</summary>
+    private void UpdatePoolLine(TrendLine line, LiquidityPool pool, Color buySide, Color sellSide)
+    {
+        line.FirstBar = pool.CreatedBarIndex;
+        line.FirstPrice = pool.Price;
+        line.SecondPrice = pool.Price;
+
+        var baseColor = pool.Side == PoolSide.BuySide ? buySide : sellSide;
+        var strength = (double)Math.Clamp(pool.Strength, 0m, 10m) / 10d;
+        var pen = line.Pen;
+
+        if (pool.State == PoolState.Consumed)
+        {
+            line.IsRay = false;
+            line.SecondBar = pool.ConsumedBarIndex + _settings.ConsumedPoolVisibleBars;
+            pen.Color = Rendering.RenderScope.WithAlpha(Color.Gray, PoolLineConsumedAlpha);
+            pen.Width = 1;
+            pen.DashStyle = DashStyle.Dash;
+        }
+        else
+        {
+            // IsRay draws from FirstBar out to whatever the current right edge is, so an
+            // active pool's line always reaches "now" without us ever tracking what the
+            // current bar is - SecondBar only has to point in the right direction.
+            line.IsRay = true;
+            line.SecondBar = pool.CreatedBarIndex + 1;
+
+            var alpha = (int)(PoolLineMinAlpha + strength * (PoolLineMaxAlpha - PoolLineMinAlpha));
+            var width = _settings.PoolLineMinWidth
+                        + (int)Math.Round(strength * (_settings.PoolLineMaxWidth - _settings.PoolLineMinWidth));
+            pen.Color = Rendering.RenderScope.WithAlpha(baseColor, alpha);
+            pen.Width = Math.Max(1, width);
+            pen.DashStyle = DashStyle.Solid;
+        }
+    }
+
+    private const int MarkerBaseAlpha = 80;
+    private const int MarkerAlphaRange = 175;
+    private const int ArmedMarkerAlpha = 90;
+
+    /// <summary>_engine.Events only ever grows, so only genuinely new events (from
+    /// _syncedEventCount onward) need a look - already-synced ones never change.</summary>
+    private void SyncConfirmedMarkers()
+    {
+        var events = _engine.Events;
+
+        for (; _syncedEventCount < events.Count; _syncedEventCount++)
+        {
+            var sweep = events[_syncedEventCount];
+
+            // MinScore/ShowMarkers are display filters over an event that stays recorded
+            // regardless - but since changing either setting triggers RecalculateValues
+            // (a full ResetState + replay), the filter only actually needs to be applied
+            // once, right here, at the moment each event is first created.
+            if (!_settings.ShowMarkers || sweep.Score < _settings.MinScore)
+                continue;
+
+            _confirmedMarkerObjects.Add(CreateConfirmedMarker(sweep));
+        }
+    }
+
+    private DrawingText CreateConfirmedMarker(SweepEvent sweep)
+    {
+        var pointsDown = sweep.Side == PoolSide.BuySide;
+        var baseColor = pointsDown ? ToDrawingColor(BuySideColor) : ToDrawingColor(SellSideColor);
+        var alpha = MarkerBaseAlpha + (int)(Math.Clamp(sweep.Score, 0d, 10d) / 10d * MarkerAlphaRange);
+        var color = Rendering.RenderScope.WithAlpha(baseColor, alpha);
+        var text = ComposeMarkerText(pointsDown, sweep.Score);
+
+        // The overload's parameter *names* are not recoverable via reflection (see
+        // docs/atas-api-notes.md) - only positions/types, resolved empirically against the
+        // compiler. Whatever this call actually did with them, Bar/TextPrice/Text/Textcolor
+        // are re-asserted through their real, unambiguous property setters right after.
+        var marker = AddText(
+            $"stophunt-confirm-{sweep.ConfirmBarIndex}-{sweep.Pool.Id}",
+            text,
+            pointsDown,
+            sweep.ConfirmBarIndex,
+            sweep.Pool.Price,
+            0,
+            0,
+            color,
+            Color.Transparent,
+            Color.Transparent,
+            9f,
+            DrawingText.TextAlign.Center,
+            true);
+
+        marker.Bar = sweep.ConfirmBarIndex;
+        marker.TextPrice = sweep.Pool.Price;
+        marker.Text = text;
+        marker.Textcolor = color;
+        marker.Outlinecolor = Color.Transparent;
+        marker.FillColor = Color.Transparent;
+
+        return marker;
+    }
+
+    private string ComposeMarkerText(bool pointsDown, double score)
+    {
+        var arrow = pointsDown ? "▼" : "▲"; // "▼" buy-side (level above, rejected down) / "▲" sell-side
+        return _settings.ShowScoreLabel ? $"{arrow} {score:0.#}" : arrow;
+    }
+
+    /// <summary>_provisionalArmed is replaced wholesale every tick. Reuses as many pooled
+    /// slots as there are currently-armed pools, growing the pool the first time it needs
+    /// to; any slots left over from a tick with more armed pools than this one are blanked,
+    /// not discarded (see the _armedMarkerObjects field comment for why).</summary>
+    private void SyncArmedMarkers(int formingBarIndex)
+    {
+        var armed = _provisionalArmed;
+
+        for (var i = 0; i < armed.Count; i++)
+        {
+            var marker = GetOrCreateArmedSlot(i);
+
+            if (!_settings.ShowArmedMarkers)
+            {
+                HideMarker(marker);
+                continue;
+            }
+
+            var pool = armed[i];
+            var pointsDown = pool.Side == PoolSide.BuySide;
+            var baseColor = pointsDown ? ToDrawingColor(BuySideColor) : ToDrawingColor(SellSideColor);
+
+            marker.Bar = formingBarIndex;
+            marker.TextPrice = pool.Price;
+            marker.Text = pointsDown ? "▽" : "△"; // hollow triangle: not confirmed yet
+            marker.Textcolor = Rendering.RenderScope.WithAlpha(baseColor, ArmedMarkerAlpha);
+            marker.Outlinecolor = Color.Transparent;
+            marker.FillColor = Color.Transparent;
+        }
+
+        for (var i = armed.Count; i < _armedMarkerObjects.Count; i++)
+            HideMarker(_armedMarkerObjects[i]);
+    }
+
+    private DrawingText GetOrCreateArmedSlot(int index)
+    {
+        if (index < _armedMarkerObjects.Count)
+            return _armedMarkerObjects[index];
+
+        var marker = AddText(
+            $"stophunt-armed-{index}",
+            string.Empty,
+            true,
+            0,
+            0m,
+            0,
+            0,
+            Color.Transparent,
+            Color.Transparent,
+            Color.Transparent,
+            9f,
+            DrawingText.TextAlign.Center,
+            true);
+
+        _armedMarkerObjects.Add(marker);
+        return marker;
     }
 
     /// <summary>Keeps the POCO bar list in step with the chart, refreshing the forming bar
@@ -556,70 +854,19 @@ public class StopHuntIndicator : Indicator
         _ => DateTime.SpecifyKind(value, DateTimeKind.Utc)
     };
 
-    private readonly Dictionary<DrawingLayouts, int> _onRenderCallsByLayout = [];
-    private DateTime _lastDiagDrawUtc = DateTime.MinValue;
-
     protected override void OnRender(RenderContext context, DrawingLayouts layout)
     {
-        // DISPROVEN: context.Clear(Color) wipes the entire shared chart canvas (candles,
-        // footprint, volume profile - everything), not just this indicator's own previous
-        // drawing. Confirmed live: candles disappeared entirely with only our own markers
-        // left on an otherwise black chart. Do not call Clear() here again.
-
-        // New hypothesis from live testing: the diagnostic text (fixed to a screen corner)
-        // only appeared/disappeared depending on where the mouse cursor was - which points
-        // at ATAS calling OnRender with a clip region limited to whatever small area needs
-        // repainting (e.g. around the cursor), not the whole panel. Anything outside that
-        // clip on a given call would simply be left as whatever was drawn there last time -
-        // which would also explain pool lines/markers "freezing" outside the clipped area.
-        // RenderContext exposes ResetClip()/SetClip()/ClipBounds; widening the clip (unlike
-        // Clear(), this doesn't erase anything) is the candidate fix.
-        var clipBeforeReset = context.ClipBounds;
+        // Pool lines and markers no longer go through here at all - they are native
+        // TrendLine/DrawingText objects (see SyncPoolLines/SyncConfirmedMarkers/
+        // SyncArmedMarkers, synced from OnCalculate) that ATAS repositions itself every
+        // frame. Only the sweep zones remain: filled, semi-transparent rectangles, for
+        // which no native equivalent was found (see docs/atas-api-notes.md) - they stay on
+        // raw RenderContext drawing, with the same known pan/zoom caveat as before.
+        //
+        // DISPROVEN during live testing: context.Clear(Color) wipes the entire shared chart
+        // canvas (candles, footprint, volume profile - everything), not just this
+        // indicator's own previous drawing. Do not call Clear() here.
         context.ResetClip();
-
-        // TEMPORARY diagnostic (see field comment above): fixed-screen-corner lines, tied
-        // to no bar or price at all, so they must stay visible and update regardless of
-        // scroll/zoom if OnRender is really being called each frame for that layout.
-        _onRenderCallCount++;
-        _onRenderCallsByLayout[layout] = _onRenderCallsByLayout.GetValueOrDefault(layout) + 1;
-        // Filtering by layout alone still produced overlapping text, meaning OnRender fires
-        // more than once per visual frame even for a single layout (likely once per dirty
-        // region/tile ATAS repaints). Throttling by wall-clock time instead guarantees at
-        // most one legible draw roughly twice a second, regardless of call multiplicity.
-        var now = DateTime.UtcNow;
-        if (Container is not null && (now - _lastDiagDrawUtc).TotalMilliseconds > 500)
-        {
-            _lastDiagDrawUtc = now;
-            var font = new OFT.Rendering.Tools.RenderFont("Arial", 11);
-            var y = Container.Region.Top + 30;
-            context.DrawString(
-                $"OnRender #{_onRenderCallCount} @ {DateTime.Now:HH:mm:ss.fff} thisCall.layout={layout}",
-                font, System.Drawing.Color.Lime, Container.Region.Left + 10, y);
-            y += 16;
-            context.DrawString($"  clipBeforeReset={clipBeforeReset}", font, System.Drawing.Color.Cyan,
-                Container.Region.Left + 10, y);
-            y += 16;
-            foreach (var (l, count) in _onRenderCallsByLayout.OrderBy(kv => kv.Key.ToString()))
-            {
-                context.DrawString($"  layout={l} calls={count}", font, System.Drawing.Color.Lime,
-                    Container.Region.Left + 10, y);
-                y += 16;
-            }
-
-            if (ChartInfo is not null && _bars.Count > 0)
-            {
-                var pc = ChartInfo.PriceChartContainer;
-                var lastBarX = pc.GetXByBarNumber(_bars.Count - 1);
-                context.DrawString(
-                    $"  priceContainer: First={pc.FirstVisibleBarNumber} Last={pc.LastVisibleBarNumber} " +
-                    $"TotalBars={pc.TotalBars} XOfLastBar({_bars.Count - 1})={lastBarX}",
-                    font, System.Drawing.Color.Yellow, Container.Region.Left + 10, y);
-                y += 16;
-                context.DrawString(
-                    $"  this.: First={FirstVisibleBarNumber} Last={LastVisibleBarNumber}",
-                    font, System.Drawing.Color.Yellow, Container.Region.Left + 10, y);
-            }
-        }
 
         if (ChartInfo is null || Container is null || _bars.Count == 0)
             return;
@@ -627,12 +874,9 @@ public class StopHuntIndicator : Indicator
         var priceContainer = ChartInfo.PriceChartContainer;
 
         // Deliberately reading FirstVisibleBarNumber/LastVisibleBarNumber off priceContainer,
-        // not off `this` (the indicator instance also exposes same-named properties). Live
-        // testing showed drawn elements freezing at a stale viewport - pool lines stuck at
-        // an old right edge, sweep markers culled as "not visible" once zoomed in - while
-        // GetXByBarNumber/GetYByPrice on this same priceContainer stayed correct throughout.
-        // That points at the indicator-level shortcut lagging the real viewport; the
-        // container is the object ATAS's own candles are drawn from, so it can't lag itself.
+        // not off `this` (the indicator instance also exposes same-named properties) - see
+        // docs/atas-api-notes.md, the indicator-level shortcut was found to lag the real
+        // viewport during live pan/zoom testing while the container's own copy did not.
         var scope = new Rendering.RenderScope(
             FirstVisibleBar: Math.Max(0, priceContainer.FirstVisibleBarNumber),
             LastVisibleBar: Math.Min(_bars.Count - 1, priceContainer.LastVisibleBarNumber),
@@ -645,13 +889,9 @@ public class StopHuntIndicator : Indicator
         var buySide = ToDrawingColor(BuySideColor);
         var sellSide = ToDrawingColor(SellSideColor);
 
-        if (_settings.ShowPoolLines)
-            Rendering.PoolLineRenderer.Draw(context, scope, _engine.Pools, _settings, buySide, sellSide);
-
-        Rendering.SweepRenderer.Draw(
-            context, scope, _engine.Events, _provisionalArmed, _bars.Count - 1, _settings, buySide, sellSide);
+        Rendering.SweepRenderer.Draw(context, scope, _engine.Events, _settings, buySide, sellSide);
     }
 
-    private static System.Drawing.Color ToDrawingColor(System.Windows.Media.Color color)
-        => System.Drawing.Color.FromArgb(color.A, color.R, color.G, color.B);
+    private static Color ToDrawingColor(System.Windows.Media.Color color)
+        => Color.FromArgb(color.A, color.R, color.G, color.B);
 }

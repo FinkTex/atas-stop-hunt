@@ -1,3 +1,76 @@
+## Native drawing objects (TrendLine/AddText) — implemented, reflection-confirmed shapes now exercised by the compiler (2026-08-02)
+
+Follow-up to the section immediately below this one: the rendering layer was rewritten to
+use `TrendLines`/`AddText` instead of raw `RenderContext` drawing for pool lines and
+markers (`StopHuntIndicator.SyncPoolLines`/`SyncConfirmedMarkers`/`SyncArmedMarkers`, all
+called from `OnCalculate`). What follows is settled by successful compilation against the
+real `ATAS.Indicators.dll` reference (`<Private>false</Private>`, so it compiles against
+the real types even though the assembly isn't copied to output) — not yet by a live chart.
+
+**`AddText` — the working overload.** Of the four overloads found, the one actually used
+is declared on `ExtendedIndicator` (13 parameters) and its position/type order matches
+`BaseDrawingText`'s/`DrawingText`'s own settable properties one-to-one, in this order:
+
+```csharp
+DrawingText AddText(string tag, string text, bool isAbovePrice, int bar, decimal price,
+    int xOffset, int yOffset, Color textColor, Color outlineColor, Color fillColor,
+    float fontSize, DrawingText.TextAlign align, bool autoSize)
+```
+
+Compiles and resolves unambiguously with `Color` = `System.Drawing.Color` (not WPF's).
+`DrawingText.TextAlign` is a nested enum with literal values `Left`, `Right`, `Center`
+(confirmed via `MetadataLoadContext`, see PART 27 in a since-reverted probe run — the
+technique from the Task 13/15 entries below, no permanent change to `ApiProbe`). Parameter
+*names* are still not recoverable from metadata (`MetadataLoadContext` never sees IL/PDB
+info), so the code additionally re-asserts `Bar`/`TextPrice`/`Text`/`Textcolor` through
+their real property setters immediately after the call, as insurance against a
+misidentified position — cheap, and it compiled clean either way.
+
+**No removal path exists for `AddText`'s objects — load-bearing finding.** Reflection was
+extended (temporary `ApiProbe` additions, PART 20–26, reverted after use) specifically
+hunting for whatever `TrendLines` is to `AddText`'s output: a list, a collection, a
+`Remove`/`Delete` method, anything. Result: **nothing found.** No `Texts` property, no
+`DrawingTexts` property, no `Remove*Text*`/`Delete*` method anywhere across
+`ATAS.Indicators`/`ATAS.Indicators.Technical`/`OFT.Rendering`/`OFT.Attributes`/
+`ATAS.DataFeedsCore`. `BaseDrawingText` does expose a settable `Tag` (`string`) property,
+which is plausibly meant for exactly this (some upsert-by-tag mechanism), but nothing in
+the reflected API surface confirms or denies that — it was not relied upon.
+
+Consequence for the implementation: `DrawingText` objects, once added, are never destroyed
+— only "soft-hidden" by blanking (`Text = ""`, `Textcolor`/`Outlinecolor`/`FillColor` all
+set to `Color.Transparent`) via `StopHuntIndicator.HideMarker`. Confirmed-sweep markers are
+hidden-then-abandoned on `ResetState()` (nothing ever revisits an old one afterwards).
+Armed-preview markers use a pooled-slot design instead (`_armedMarkerObjects`, grows to the
+high-water mark of simultaneously-armed pools and is reused forever, slots blanked rather
+than freed) specifically so `ResetState()` — which `RecalculateValues()` can trigger
+repeatedly while a user drags a settings slider — doesn't leak a fresh batch of objects
+every time. **Whether blanking actually renders as fully invisible (no residual outline/
+fill box, no stray empty-string glyph) is unverified — this needs the live chart.**
+
+**`TrendLine`/`Pen` — real, removable, and mutable in place.** `ExtendedIndicator.TrendLines`
+is a genuine `List<TrendLine>`: `Add`/`Remove` work as expected and were used for real
+removal (pools the registry ages out, and the full cleanup in `ResetState()`).
+`TrendLine.Pen` is `System.Drawing.Pen` — a real `IDisposable` GDI object, unlike
+`RenderPen`. Two consequences acted on: (1) removed `TrendLine`s have their `Pen` disposed
+explicitly (`line.Pen.Dispose()`) right after `TrendLines.Remove(line)`; (2) rather than
+allocating a new `Pen` every sync (called once per closed bar per live pool, for as long as
+the pool lives), `Pen.Color`/`Width`/`DashStyle` are mutated in place on the existing `Pen`
+— avoids a slow GDI-handle leak over a long session without needing to dispose-and-replace
+on every single sync.
+
+**Open items for live verification (Task 16), all flagged in code comments too:**
+- Does a `TrendLine` with `IsRay = true` actually extend to the current right edge on pan/
+  zoom, as its name and the reflected shape suggest? This is the entire point of switching
+  to it.
+- Does a blanked (`Text=""`, fully transparent colors) `DrawingText` render as truly
+  invisible?
+- Is the guessed 13-parameter `AddText` position mapping actually correct at runtime (as
+  opposed to merely compiling)? The immediate post-call property re-assignment is a safety
+  net for this, but only a live chart proves it either was or wasn't necessary.
+- `isAbovePrice` was passed as `pointsDown` for confirmed markers (a guess: "true" for a
+  buy-side hunt, since that pool sits above the highs) — purely cosmetic if wrong, worth a
+  glance on the live chart.
+
 ## RenderContext-based drawing does not reliably track pan/zoom — root cause found, Task 16 live testing (2026-08-02)
 
 **Symptom, extensively live-tested:** pool lines and sweep markers, drawn via raw `RenderContext`
