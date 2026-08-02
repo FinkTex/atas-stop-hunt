@@ -98,3 +98,10 @@ Task 12: minor (deferred): PoolRegistry merge does not refresh PublishedBarIndex
 Task 12: complete (commits 6274d41..52c6cd9, review clean).
 MERGE: wt/task-12 merged into feature/stop-hunt-indicator; suite 151/151 green after merge.
 STATE: 12/16 complete (tasks 1-13 except none remaining — 1-11 and 13 merged earlier, 12 merged this session). Next: task 14 (OnCalculate adapter), then 15, then 16 (needs the user in ATAS).
+Task 14: implemented in worktree wt/task-14, commit 1c0c848, 157/157 tests. GetProvisionalArmed added to StopHuntEngine (stateless preview of the forming bar against active pools, mirrors SweepTracker's own penetration check exactly). OnCalculate now feeds only closed bars to ProcessBar via a _processedUpTo counter; bar==0 recurring triggers a full ResetState (new engine instance, bar list cleared). ToBar/ToUtc is the single ATAS-to-domain translation point in the whole project.
+Task 14: minor (deferred): ThePreviewChangesNoState only compares (Id, State, TouchCount), not Strength/MaxProminenceTicks/ConsumedBarIndex/PublishedBarIndex/Price/Type — reviewer confirmed the implementation is read-only regardless, but the test is weaker than its comment claims.
+Task 14: minor (deferred): InstrumentInfo?.TickSize timing at OnInitialize is unconfirmed (fallback 0.25 is correct for NQ regardless) — flag for Task 16 manual check.
+Task 14: OPEN FOR TASK 16 (carried from the brief, not a defect): whether IndicatorCandle.Time/LastTime are UTC or exchange-local is still unverified by reflection alone. ToUtc treats Unspecified-kind as already-UTC as the only defensible default without live chart access. If wrong, fix ToUtc, not SessionClock.
+Task 14: complete (commits 8ef90b5..1c0c848, review clean).
+MERGE: wt/task-14 merged into feature/stop-hunt-indicator; suite 157/157 green after merge.
+STATE: 13/16 complete. Next: task 15 (rendering), then 16 (needs the user in ATAS).

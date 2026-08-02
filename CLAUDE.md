@@ -5,8 +5,8 @@ ATAS-Indikator zur Erkennung von Stop-Hunts / Liquidity Sweeps. Ziel-Artefakt is
 
 ## Stand (Stand: 2026-08-02)
 
-**Die Fachlogik ist gebaut und geprüft.** Branch: `feature/stop-hunt-indicator`.
-Testlage: **151 Tests grün**, Build warnungsfrei.
+**Die Fachlogik ist gebaut und geprüft, der Indikator rechnet jetzt live mit.** Branch:
+`feature/stop-hunt-indicator`. Testlage: **157 Tests grün**, Build warnungsfrei.
 
 | Aufgabe | Stand |
 |---|---|
@@ -23,8 +23,8 @@ Testlage: **151 Tests grün**, Build warnungsfrei.
 | 11 `OrderflowScorer` | ✅ |
 | 12 `StopHuntEngine` (Verdrahtung) | ✅ |
 | 13 ATAS-Settings-Properties | ✅ |
-| 14 `OnCalculate`-Adapter | offen — **hier weitermachen** |
-| 15 Rendering | offen |
+| 14 `OnCalculate`-Adapter | ✅ |
+| 15 Rendering | offen — **hier weitermachen** |
 | 16 Abnahme im Chart | offen, **braucht den Nutzer** |
 
 **Arbeitsweise:** Ausführung nach [`docs/superpowers/plans/2026-08-01-stop-hunt-indicator.md`](docs/superpowers/plans/2026-08-01-stop-hunt-indicator.md),
@@ -35,33 +35,23 @@ ein Subagent je Aufgabe plus getrennte Prüfung. Vollständiges Protokoll aller 
 
 ## ⚠️ Beim Wiedereinstieg zuerst lesen
 
-### 1. Der Pool-Alterungs-Defekt ist behoben und gemerged
+### 1. Der Indikator ist jetzt live verdrahtet (Aufgabe 14 gemerged)
 
-Der frühere kritische Defekt (Overnight-, Vortages- und Vorwochen-Level erschienen nie im Chart, weil
-`PoolRegistry.RemoveStalePools` gegen die falsche Bar-Referenz alterte) ist behoben. Die Korrektur
-(`LiquidityPool.PublishedBarIndex`, angepasste `PoolRegistry.Add`-Signatur, Alterung gegen
-`PublishedBarIndex` statt `CreatedBarIndex`) wurde geprüft — Review reproduzierte die Gegenprobe
-(alte Logik wiederhergestellt → neuer Test schlägt fehl) — und ist gemerged. Details im Protokoll,
-Einträge ab „Task 12: review of range 6274d41..52c6cd9 complete".
-
-Zwei zurückgestellte Kleinbefunde aus dieser Prüfung (kein Merge-Hindernis, kein akuter
-Handlungsbedarf):
-
-- Ein Testkommentar behauptet, ein dritter Test bestätige ebenfalls `Consumed`-Zustand — tut er
-  nicht, nur Doku-Ungenauigkeit.
-- Beim Merging zweier Pools wird `PublishedBarIndex` des überlebenden (älteren) Pools nicht
-  aufgefrischt. Unter den Standardeinstellungen unwahrscheinlich zu treffen, wird aber relevanter,
-  wenn `MaxPoolAgeBars` hochgesetzt wird.
+`OnCalculate` speist den Engine seit Aufgabe 14 tatsächlich mit echten Bars. Kernpunkt: ATAS ruft
+`OnCalculate` für die noch laufende Bar bei jedem Tick erneut auf — der Engine verarbeitet deshalb
+strikt nur abgeschlossene Bars (`_processedUpTo`-Zähler), während eine neue, zustandsfreie
+Vorschau-Methode (`GetProvisionalArmed`) die laufende Bar gegen die aktiven Pools prüft, ohne
+etwas zu verändern. So erscheint „Armed" weiterhin sofort beim Durchstich, „Confirmed" erst am
+Bar-Schluss. Review sauber, gemerged. Details im Protokoll ab „Task 14: implemented".
 
 ### 2. Zweig- und Arbeitskopien-Zustand
 
-- Arbeitszweig: **`feature/stop-hunt-indicator`**, **151 Tests grün**.
-- Alle `wt/*`-Arbeitszweige (task-4 bis task-13) sind gemerged, aufgeräumt und gelöscht. Nur noch
-  `feature/stop-hunt-indicator` und `master` existieren.
+- Arbeitszweig: **`feature/stop-hunt-indicator`**, **157 Tests grün**.
+- Keine `wt/*`-Arbeitszweige offen. Nur `feature/stop-hunt-indicator` und `master` existieren.
 
 ### 3. Nächster Schritt
 
-Aufgabe 14 (`OnCalculate`-Adapter) nach Plan angehen, danach 15 → 16.
+Aufgabe 15 (Rendering: `PoolLineRenderer`, `SweepRenderer`) nach Plan angehen, danach 16.
 Die Aufgaben-Briefings liegen fertig unter `.superpowers/sdd/2026-08-01-stop-hunt-indicator/`.
 
 ### 4. Offene Punkte für die Abnahme (Aufgabe 16)
@@ -69,6 +59,9 @@ Die Aufgaben-Briefings liegen fertig unter `.superpowers/sdd/2026-08-01-stop-hun
 - Prüfen, ob `RedrawChart(new RedrawArg(Rectangle.Empty){ForceRedraw=true})` den Chart wirklich neu
   zeichnet. Falls ja, können `MinScore` und die Sichtbarkeits-Schalter von `RecalculateValues()` auf
   den billigeren Redraw-Pfad wechseln.
+- Prüfen, ob `IndicatorCandle.Time`/`LastTime` wirklich UTC liefern (bislang nur per Reflection als
+  `DateTime` verifiziert, nicht die Zeitzonen-Semantik). Falls nicht, muss `ToUtc` in
+  `StopHuntIndicator.cs` angepasst werden — nicht `SessionClock`.
 - Zurückgestellte Kleinbefunde stehen im Protokoll unter „minor (deferred)".
 
 > **Maßgebliches Dokument ist die Spec:**
