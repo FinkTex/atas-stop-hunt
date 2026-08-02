@@ -5,8 +5,8 @@ ATAS-Indikator zur Erkennung von Stop-Hunts / Liquidity Sweeps. Ziel-Artefakt is
 
 ## Stand (Stand: 2026-08-02)
 
-**Die Fachlogik ist gebaut und geprüft, der Indikator rechnet jetzt live mit.** Branch:
-`feature/stop-hunt-indicator`. Testlage: **157 Tests grün**, Build warnungsfrei.
+**Die Fachlogik ist gebaut und geprüft, der Indikator rechnet und zeichnet jetzt.** Branch:
+`feature/stop-hunt-indicator`. Testlage: **157 Tests grün**, Build warnungsfrei (beide DLLs).
 
 | Aufgabe | Stand |
 |---|---|
@@ -24,8 +24,8 @@ ATAS-Indikator zur Erkennung von Stop-Hunts / Liquidity Sweeps. Ziel-Artefakt is
 | 12 `StopHuntEngine` (Verdrahtung) | ✅ |
 | 13 ATAS-Settings-Properties | ✅ |
 | 14 `OnCalculate`-Adapter | ✅ |
-| 15 Rendering | offen — **hier weitermachen** |
-| 16 Abnahme im Chart | offen, **braucht den Nutzer** |
+| 15 Rendering | ✅ |
+| 16 Abnahme im Chart | offen, **braucht den Nutzer** — **hier weitermachen** |
 
 **Arbeitsweise:** Ausführung nach [`docs/superpowers/plans/2026-08-01-stop-hunt-indicator.md`](docs/superpowers/plans/2026-08-01-stop-hunt-indicator.md),
 ein Subagent je Aufgabe plus getrennte Prüfung. Vollständiges Protokoll aller Prüfbefunde:
@@ -35,24 +35,37 @@ ein Subagent je Aufgabe plus getrennte Prüfung. Vollständiges Protokoll aller 
 
 ## ⚠️ Beim Wiedereinstieg zuerst lesen
 
-### 1. Der Indikator ist jetzt live verdrahtet (Aufgabe 14 gemerged)
+### 1. Aller Code ist fertig — Aufgabe 15 (Rendering) ist gemerged
 
-`OnCalculate` speist den Engine seit Aufgabe 14 tatsächlich mit echten Bars. Kernpunkt: ATAS ruft
-`OnCalculate` für die noch laufende Bar bei jedem Tick erneut auf — der Engine verarbeitet deshalb
-strikt nur abgeschlossene Bars (`_processedUpTo`-Zähler), während eine neue, zustandsfreie
-Vorschau-Methode (`GetProvisionalArmed`) die laufende Bar gegen die aktiven Pools prüft, ohne
-etwas zu verändern. So erscheint „Armed" weiterhin sofort beim Durchstich, „Confirmed" erst am
-Bar-Schluss. Review sauber, gemerged. Details im Protokoll ab „Task 14: implemented".
+Pool-Linien, Sweep-Zonen und Marker zeichnen jetzt im Chart (`PoolLineRenderer`, `SweepRenderer`,
+über `OnRender` verdrahtet). Ein Prüfbefund unterwegs: der gedimmte „Armed"-Frühwarn-Marker klebte
+am rechten Rand des gerade sichtbaren Chart-Ausschnitts statt an der tatsächlich laufenden Kerze —
+das stammte aus der ursprünglichen Aufgabenvorlage, nicht aus der Umsetzung, und ist behoben und
+nachgeprüft. Details im Protokoll ab „Task 15: implemented".
+
+**Damit ist aller Code fertig.** Es bleibt nur noch Aufgabe 16 — die Prüfung im echten Chart. Das
+kann kein Test übernehmen, das brauche ich dich für.
 
 ### 2. Zweig- und Arbeitskopien-Zustand
 
-- Arbeitszweig: **`feature/stop-hunt-indicator`**, **157 Tests grün**.
+- Arbeitszweig: **`feature/stop-hunt-indicator`**, **157 Tests grün**, Build sauber (`StopHunt.dll`
+  und `StopHunt.Core.dll`).
 - Keine `wt/*`-Arbeitszweige offen. Nur `feature/stop-hunt-indicator` und `master` existieren.
 
-### 3. Nächster Schritt
+### 3. Nächster Schritt — Aufgabe 16, braucht dich am Chart
 
-Aufgabe 15 (Rendering: `PoolLineRenderer`, `SweepRenderer`) nach Plan angehen, danach 16.
-Die Aufgaben-Briefings liegen fertig unter `.superpowers/sdd/2026-08-01-stop-hunt-indicator/`.
+Kurz gesagt: ATAS schließen, `./deploy.ps1` laufen lassen, den Indikator „Stop Hunt" auf einen
+NQ-Chart legen und zusammen mit mir gegenprüfen, ob das, was zu sehen ist, mit dem übereinstimmt,
+was der Markt tatsächlich gemacht hat. Volles Ablaufprotokoll (Schritt für Schritt) steht in
+`.superpowers/sdd/2026-08-01-stop-hunt-indicator/task-16-brief.md`. Die zwei wichtigsten
+Prüfpunkte, weil sie am ehesten etwas Falsches sichtbar machen würden:
+
+- **Overnight-Range (ONH/ONL):** Sitzt sie zur richtigen Uhrzeit? Das ist der schärfste Test dafür,
+  ob ATAS' Zeitstempel wirklich UTC sind, wie der Code bislang annimmt (siehe Punkt 4 unten) — ist
+  sie um Stunden verschoben, muss `ToUtc` in `StopHuntIndicator.cs` korrigiert werden, nicht die
+  Session-Logik.
+- **Settings ohne Neuladen:** `Return Window (seconds)` im Dialog ändern und bestätigen — der Chart
+  muss sich sofort aktualisieren, ohne den Indikator neu hinzuzufügen.
 
 ### 4. Offene Punkte für die Abnahme (Aufgabe 16)
 
