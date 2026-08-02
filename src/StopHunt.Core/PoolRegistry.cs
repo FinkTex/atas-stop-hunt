@@ -29,6 +29,12 @@ public sealed class PoolRegistry
     /// <summary>Adds a pool, or folds it into an existing one within merge tolerance.
     /// Merging keeps the chart from filling with bundles of near-identical lines.
     ///
+    /// <para><paramref name="barIndex"/> is recorded onto <see cref="LiquidityPool.PublishedBarIndex"/>
+    /// — the bar this candidate is entering the registry's active set, which is what
+    /// <c>RemoveStalePools</c> ages active pools on. A pool can be created (its
+    /// <see cref="LiquidityPool.CreatedBarIndex"/>) long before it is published here: a
+    /// session/day/week extreme only publishes when its period closes.</para>
+    ///
     /// <para><b>Load-bearing invariant:</b> only <see cref="LiquidityPool.IsActive"/> pools are
     /// ever considered as merge targets or evicted here. A pool with a sweep in progress
     /// (tracked by <c>SweepTracker</c> as an armed pool) is always <see cref="PoolState.Consumed"/>
@@ -38,9 +44,13 @@ public sealed class PoolRegistry
     /// <c>ArmedSweep</c>) can never be silently evicted and replaced by a merge here. Do not relax
     /// the <c>IsActive</c> filter below without re-checking that invariant — doing so would let a
     /// sweep in progress end up pointing at a detached object under a dead <see cref="LiquidityPool.Id"/>.</para></summary>
-    public void Add(LiquidityPool pool)
+    public void Add(LiquidityPool pool, int barIndex)
     {
         ArgumentNullException.ThrowIfNull(pool);
+
+        // This candidate is entering the registry's active set right now, whether it ends up
+        // stored as-is below or as the survivor of a merge.
+        pool.PublishedBarIndex = barIndex;
 
         var tolerance = _settings.TicksToPrice(_settings.MergeToleranceTicks);
 
@@ -67,6 +77,13 @@ public sealed class PoolRegistry
 
         survivor.TouchCount = existing.TouchCount + pool.TouchCount;
         survivor.MaxProminenceTicks = Math.Max(existing.MaxProminenceTicks, pool.MaxProminenceTicks);
+
+        // PublishedBarIndex is deliberately left untouched here rather than reconciled: if
+        // `existing` survives, it keeps the bar it originally joined the registry, since it
+        // has sat there continuously since then; if the incoming `pool` survives instead, it
+        // already carries this bar's index from the assignment above, which is correct
+        // because it is only now taking a slot in the registry, regardless of how long ago
+        // its level actually formed.
 
         if (!ReferenceEquals(survivor, existing))
         {
@@ -148,7 +165,7 @@ public sealed class PoolRegistry
                 return barIndex - p.ConsumedBarIndex > _settings.ConsumedPoolVisibleBars;
 
             return _settings.MaxPoolAgeBars > 0
-                   && barIndex - p.CreatedBarIndex > _settings.MaxPoolAgeBars;
+                   && barIndex - p.PublishedBarIndex > _settings.MaxPoolAgeBars;
         });
     }
 }
