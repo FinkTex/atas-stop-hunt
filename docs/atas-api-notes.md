@@ -1,3 +1,114 @@
+## RenderContext-based drawing does not reliably track pan/zoom — root cause found, Task 16 live testing (2026-08-02)
+
+**Symptom, extensively live-tested:** pool lines and sweep markers, drawn via raw `RenderContext`
+calls in `OnRender` (`PoolLineRenderer`/`SweepRenderer`), stay visually frozen at old pixel
+positions while panning/zooming the chart, even though every value feeding the coordinate math
+(`priceContainer.FirstVisibleBarNumber`/`LastVisibleBarNumber`/`GetXByBarNumber`/`GetYByPrice`)
+was confirmed live and correct on every call (a diagnostic overlay proved `OnRender` fires
+continuously with fresh, changing values). Ruled out along the way, each with live evidence:
+- Subscribing to only `DrawingLayouts.Final` — fixed nothing by itself; subscribing to
+  `Historical | LatestBar | Final` did not fix the freeze either, though it may still be correct/needed.
+- Reading `FirstVisibleBarNumber`/`LastVisibleBarNumber` off the indicator instance instead of
+  `priceContainer` — switched to the container's copy, no change in the freeze behaviour.
+- A clip-region restriction (`context.ClipBounds`) limiting redraws to a small area near the
+  mouse — disproven: `clipBeforeReset` was the full panel rectangle on every sampled call.
+- Missing `context.Clear(Color)` before drawing — **actively harmful**, not the fix: `Clear`
+  wipes the *entire shared chart canvas* (candles, footprint, volume profile, everything), not
+  a private per-indicator layer. Confirmed live: candles vanished entirely, leaving only our own
+  markers on an otherwise black chart. Do not call `Clear()` on the `OnRender` context again.
+
+**Actual root cause (best-supported conclusion):** `RenderContext`/`OnRender` is the wrong
+mechanism entirely for content that must stay bar/price-anchored across pans and zooms. ATAS's
+own candles, footprint and volume profile always tracked correctly because they are *not* drawn
+this way internally — and neither are user-drawn trend lines, which is why those always pan
+correctly. There is a second, completely separate drawing mechanism for exactly this purpose:
+**native, bar/price-anchored drawing objects** that ATAS itself is responsible for positioning
+every frame, added once and left for the platform to manage.
+
+**Discovered API surface (reflection-confirmed shape, not yet executed against a live chart):**
+
+- `ExtendedIndicator.TrendLines` — `List<ATAS.Indicators.Drawing.TrendLine>`. `TrendLine` has
+  `FirstBar`/`FirstPrice`/`SecondBar`/`SecondPrice` (int/decimal), `Pen` (`System.Drawing.Pen`,
+  the plain BCL type, not `RenderPen`), and `IsRay` (`bool`) — a ray drawn from the first point
+  and extended indefinitely past the edge of the chart, which sidesteps ever needing to know
+  "what is the current bar" for a still-active pool's line at all.
+- `ExtendedIndicator.HorizontalLinesTillTouch` — `List<ATAS.Indicators.Drawing.LineTillTouch>`,
+  a `TrendLine` subclass with its own `CheckIfTouched(decimal, decimal, int, int)` and `Finished`.
+  Not used here: this project already has its own touch/consumption detection
+  (`PoolRegistry`/`SweepTracker`), so a plain `TrendLine` with full manual control is the better
+  fit than re-deriving state from this type's built-in touch logic.
+- `Indicator.AddText(...)` (four overloads, exact parameter *names* not recoverable via
+  `MetadataLoadContext` — only shapes; resolve empirically against the compiler, the established
+  pattern in this project for exactly this situation) returns a `Drawing.DrawingText`, which has
+  `Bar` (int), `TextPrice` (decimal), `Text` (string), `Textcolor`/`Outlinecolor`/`FillColor`
+  (`System.Drawing.Color`), `IsAbovePrice` (bool), `XOffset`/`YOffset` (int), `FontSize` (float),
+  `AutoSize` (bool), `Align` (`DrawingText.TextAlign`). Candidate mechanism for score labels and
+  (via a triangle glyph, e.g. "▲"/"▼", as the text) the confirm/armed markers, replacing
+  `context.DrawString`/`FillPolygon`.
+- No native equivalent was found for a filled, semi-transparent rectangle (the sweep zones).
+  `TrendLines`/`HorizontalLinesTillTouch` are lines only, `AddText` is text only. Sweep zones may
+  need to stay on raw `RenderContext.FillRectangle` (same freeze risk applies) or be redesigned.
+- `IDrawingObjectsListInfo` (`ChartInfo.DrawingObjectsListInfo`) only exposes `HorizontalLines`/
+  `HorizontalChannels` as read-only `IEnumerable` — for *reading* what the user has manually
+  drawn, not a mechanism for an indicator to add its own objects. Not useful here.
+
+**Design implication for the fix:** since these native objects are positioned by ATAS every
+frame regardless of when we touch them, the natural sync point is wherever the underlying data
+actually changes (i.e. after `_engine.ProcessBar(...)` inside `OnCalculate`), not inside
+`OnRender` — `OnRender` fires far more often than the domain state changes, and native objects
+do not need re-positioning on every paint the way raw pixel drawing did.
+
+## DrawingLayouts is a [Flags] enum — resolved during Task 16 live testing (2026-08-02)
+
+Reflection-confirmed numeric values: `None=1`, `Historical=2`, `LatestBar=4`, `Final=8`
+(has `[FlagsAttribute]`, so these combine with `|`).
+
+**Symptom that led here:** in live testing on a real NQ M5 chart, all drawn elements (pool
+lines, sweep zones, markers) stayed frozen at their last-rendered screen position when the
+user panned/scrolled the chart with the mouse — they only updated on a real recalculation
+(e.g. a settings change). The candles themselves scrolled normally underneath.
+
+**Cause:** `StopHuntIndicator`'s constructor called `SubscribeToDrawingEvents(DrawingLayouts.Final)`
+only (copied from the Task 1 plan template, never tested against panning specifically — the
+Task 1 probe only confirmed a line and text appeared once, on initial load). ATAS evidently
+renders the scrollable historical chart area as its own layer (`Historical`) that repaints
+independently on pan/zoom without a full recalculation; an indicator subscribed only to
+`Final` never gets an `OnRender` call for that repaint, so its last-drawn pixels just sit
+there while the candles move.
+
+**Fix:** subscribe to `DrawingLayouts.Historical | DrawingLayouts.LatestBar | DrawingLayouts.Final`
+instead of `Final` alone. `Historical` is what makes pool lines/sweep zones track panning of
+past bars; `LatestBar` is presumably what the armed-preview marker on the still-forming bar
+needs. Not independently verified which single flag is strictly necessary vs. which are
+belt-and-braces — subscribing to all three was the pragmatic fix given the cost of an extra
+`OnRender` call is negligible for this indicator's draw volume. If this needs revisiting,
+the numeric values above make it easy to test flags individually.
+
+## Indicator.FirstVisibleBarNumber/LastVisibleBarNumber lag the real viewport — resolved during Task 16 live testing (2026-08-02)
+
+After the `DrawingLayouts` fix above, panning improved but two symptoms remained: pool lines
+for still-active pools stayed truncated at some old right edge instead of reaching the current
+bar (visually "trailing left", sometimes floating entirely off in blank space to the left of
+the visible candles), and sweep markers/zones progressively disappeared the further the user
+zoomed in on the same time range.
+
+**Cause:** `OnRender` built `RenderScope` from `FirstVisibleBarNumber`/`LastVisibleBarNumber`
+read directly off the indicator instance (`this.FirstVisibleBarNumber`, inherited from
+`ATAS.Indicators.Indicator`). Reflection (`ApiProbe` PART 17-19, temporary, reverted after)
+confirms this pair exists as a **separate** property declared independently on `Indicator`
+*and* on `IChartContainer` (the runtime type of `ChartInfo.PriceChartContainer`, the object
+already used for `GetXByBarNumber`/`GetYByPrice`). The indicator-level pair does not reliably
+track the live viewport on pure pan/zoom — it appears to reflect a snapshot from around the
+last real recalculation rather than the current screen. `IChartContainer`'s own copy did not
+show this problem: since `GetXByBarNumber`/`GetYByPrice` on that same container object were
+already positioning elements correctly when they rendered at all, its visible-range properties
+are the trustworthy source, not `this`'s.
+
+**Fix:** read `priceContainer.FirstVisibleBarNumber`/`priceContainer.LastVisibleBarNumber`
+instead of the indicator-level shortcut, using the same `ChartInfo.PriceChartContainer`
+instance already captured for the coordinate delegates. `IChartContainer` additionally exposes
+`TotalBars` and `GetVisibleBarsCount` if a future task needs them.
+
 # ATAS API notes
 
 Generated by `tools/ApiProbe` (a throwaway reflection probe, see Task 1). Since

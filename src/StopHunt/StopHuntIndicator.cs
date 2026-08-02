@@ -29,11 +29,24 @@ public class StopHuntIndicator : Indicator
     /// read by the renderer for the dimmed armed markers.</summary>
     private IReadOnlyList<LiquidityPool> _provisionalArmed = [];
 
+    // TEMPORARY diagnostic (Task 16 live-testing investigation) - remove once the
+    // pan/zoom freeze is confirmed fixed. Proves whether OnRender is even being invoked
+    // during a pure pan/zoom, independent of every coordinate/scope calculation above.
+    private int _onRenderCallCount;
+
     public StopHuntIndicator() : base(true)
     {
         DenyToChangePanel = true;
         EnableCustomDrawing = true;
-        SubscribeToDrawingEvents(DrawingLayouts.Final);
+
+        // DrawingLayouts is a [Flags] enum (reflection-confirmed: None=1, Historical=2,
+        // LatestBar=4, Final=8). Subscribing to Final alone only gets OnRender called for
+        // the compositing pass, not for panning/scrolling the historical view - which ATAS
+        // repaints as its own layer. That left every drawn element frozen at the pixel
+        // position of the last real recalculation while the candles scrolled underneath.
+        // Historical covers the scrollable historical area our pool lines and sweep zones
+        // live in; LatestBar covers the still-forming bar the armed preview marker sits on.
+        SubscribeToDrawingEvents(DrawingLayouts.Historical | DrawingLayouts.LatestBar | DrawingLayouts.Final);
         DrawAbovePrice = false;
     }
 
@@ -543,16 +556,86 @@ public class StopHuntIndicator : Indicator
         _ => DateTime.SpecifyKind(value, DateTimeKind.Utc)
     };
 
+    private readonly Dictionary<DrawingLayouts, int> _onRenderCallsByLayout = [];
+    private DateTime _lastDiagDrawUtc = DateTime.MinValue;
+
     protected override void OnRender(RenderContext context, DrawingLayouts layout)
     {
+        // DISPROVEN: context.Clear(Color) wipes the entire shared chart canvas (candles,
+        // footprint, volume profile - everything), not just this indicator's own previous
+        // drawing. Confirmed live: candles disappeared entirely with only our own markers
+        // left on an otherwise black chart. Do not call Clear() here again.
+
+        // New hypothesis from live testing: the diagnostic text (fixed to a screen corner)
+        // only appeared/disappeared depending on where the mouse cursor was - which points
+        // at ATAS calling OnRender with a clip region limited to whatever small area needs
+        // repainting (e.g. around the cursor), not the whole panel. Anything outside that
+        // clip on a given call would simply be left as whatever was drawn there last time -
+        // which would also explain pool lines/markers "freezing" outside the clipped area.
+        // RenderContext exposes ResetClip()/SetClip()/ClipBounds; widening the clip (unlike
+        // Clear(), this doesn't erase anything) is the candidate fix.
+        var clipBeforeReset = context.ClipBounds;
+        context.ResetClip();
+
+        // TEMPORARY diagnostic (see field comment above): fixed-screen-corner lines, tied
+        // to no bar or price at all, so they must stay visible and update regardless of
+        // scroll/zoom if OnRender is really being called each frame for that layout.
+        _onRenderCallCount++;
+        _onRenderCallsByLayout[layout] = _onRenderCallsByLayout.GetValueOrDefault(layout) + 1;
+        // Filtering by layout alone still produced overlapping text, meaning OnRender fires
+        // more than once per visual frame even for a single layout (likely once per dirty
+        // region/tile ATAS repaints). Throttling by wall-clock time instead guarantees at
+        // most one legible draw roughly twice a second, regardless of call multiplicity.
+        var now = DateTime.UtcNow;
+        if (Container is not null && (now - _lastDiagDrawUtc).TotalMilliseconds > 500)
+        {
+            _lastDiagDrawUtc = now;
+            var font = new OFT.Rendering.Tools.RenderFont("Arial", 11);
+            var y = Container.Region.Top + 30;
+            context.DrawString(
+                $"OnRender #{_onRenderCallCount} @ {DateTime.Now:HH:mm:ss.fff} thisCall.layout={layout}",
+                font, System.Drawing.Color.Lime, Container.Region.Left + 10, y);
+            y += 16;
+            context.DrawString($"  clipBeforeReset={clipBeforeReset}", font, System.Drawing.Color.Cyan,
+                Container.Region.Left + 10, y);
+            y += 16;
+            foreach (var (l, count) in _onRenderCallsByLayout.OrderBy(kv => kv.Key.ToString()))
+            {
+                context.DrawString($"  layout={l} calls={count}", font, System.Drawing.Color.Lime,
+                    Container.Region.Left + 10, y);
+                y += 16;
+            }
+
+            if (ChartInfo is not null && _bars.Count > 0)
+            {
+                var pc = ChartInfo.PriceChartContainer;
+                var lastBarX = pc.GetXByBarNumber(_bars.Count - 1);
+                context.DrawString(
+                    $"  priceContainer: First={pc.FirstVisibleBarNumber} Last={pc.LastVisibleBarNumber} " +
+                    $"TotalBars={pc.TotalBars} XOfLastBar({_bars.Count - 1})={lastBarX}",
+                    font, System.Drawing.Color.Yellow, Container.Region.Left + 10, y);
+                y += 16;
+                context.DrawString(
+                    $"  this.: First={FirstVisibleBarNumber} Last={LastVisibleBarNumber}",
+                    font, System.Drawing.Color.Yellow, Container.Region.Left + 10, y);
+            }
+        }
+
         if (ChartInfo is null || Container is null || _bars.Count == 0)
             return;
 
         var priceContainer = ChartInfo.PriceChartContainer;
 
+        // Deliberately reading FirstVisibleBarNumber/LastVisibleBarNumber off priceContainer,
+        // not off `this` (the indicator instance also exposes same-named properties). Live
+        // testing showed drawn elements freezing at a stale viewport - pool lines stuck at
+        // an old right edge, sweep markers culled as "not visible" once zoomed in - while
+        // GetXByBarNumber/GetYByPrice on this same priceContainer stayed correct throughout.
+        // That points at the indicator-level shortcut lagging the real viewport; the
+        // container is the object ATAS's own candles are drawn from, so it can't lag itself.
         var scope = new Rendering.RenderScope(
-            FirstVisibleBar: Math.Max(0, FirstVisibleBarNumber),
-            LastVisibleBar: Math.Min(_bars.Count - 1, LastVisibleBarNumber),
+            FirstVisibleBar: Math.Max(0, priceContainer.FirstVisibleBarNumber),
+            LastVisibleBar: Math.Min(_bars.Count - 1, priceContainer.LastVisibleBarNumber),
             XOfBar: priceContainer.GetXByBarNumber,
             YOfPrice: price => priceContainer.GetYByPrice(price, false));
 
