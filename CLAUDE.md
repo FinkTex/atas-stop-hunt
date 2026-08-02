@@ -3,10 +3,10 @@
 ATAS-Indikator zur Erkennung von Stop-Hunts / Liquidity Sweeps. Ziel-Artefakt ist eine
 .NET-DLL, die in ATAS als Indikator geladen wird.
 
-## Stand (Stand: 2026-08-01)
+## Stand (Stand: 2026-08-02)
 
-**Die Fachlogik ist weitgehend gebaut und geprüft.** Branch: `feature/stop-hunt-indicator`.
-Testlage: **113 Tests grün**, Build warnungsfrei.
+**Die Fachlogik ist gebaut und geprüft.** Branch: `feature/stop-hunt-indicator`.
+Testlage: **151 Tests grün**, Build warnungsfrei.
 
 | Aufgabe | Stand |
 |---|---|
@@ -20,10 +20,10 @@ Testlage: **113 Tests grün**, Build warnungsfrei.
 | 8 `SessionPoolDetector` | ✅ |
 | 9 `ReferenceLevelDetector` | ✅ |
 | 10 `SweepTracker` | ✅ |
-| 11 `OrderflowScorer` | in Nachkontrolle |
-| 12 `StopHuntEngine` (Verdrahtung) | offen — **hier weitermachen** |
+| 11 `OrderflowScorer` | ✅ |
+| 12 `StopHuntEngine` (Verdrahtung) | ✅ |
 | 13 ATAS-Settings-Properties | ✅ |
-| 14 `OnCalculate`-Adapter | offen |
+| 14 `OnCalculate`-Adapter | offen — **hier weitermachen** |
 | 15 Rendering | offen |
 | 16 Abnahme im Chart | offen, **braucht den Nutzer** |
 
@@ -35,43 +35,34 @@ ein Subagent je Aufgabe plus getrennte Prüfung. Vollständiges Protokoll aller 
 
 ## ⚠️ Beim Wiedereinstieg zuerst lesen
 
-### 1. Offener kritischer Defekt — Pools altern nach der falschen Uhr
+### 1. Der Pool-Alterungs-Defekt ist behoben und gemerged
 
-**Symptom, wenn ungefixt:** Overnight-Hoch/Tief, Vortages- und Vorwochen-Level erscheinen im Chart
-**gar nicht**. Nur Swing-Level funktionieren. Zwei der drei Detektoren fallen lautlos aus.
+Der frühere kritische Defekt (Overnight-, Vortages- und Vorwochen-Level erschienen nie im Chart, weil
+`PoolRegistry.RemoveStalePools` gegen die falsche Bar-Referenz alterte) ist behoben. Die Korrektur
+(`LiquidityPool.PublishedBarIndex`, angepasste `PoolRegistry.Add`-Signatur, Alterung gegen
+`PublishedBarIndex` statt `CreatedBarIndex`) wurde geprüft — Review reproduzierte die Gegenprobe
+(alte Logik wiederhergestellt → neuer Test schlägt fehl) — und ist gemerged. Details im Protokoll,
+Einträge ab „Task 12: review of range 6274d41..52c6cd9 complete".
 
-**Ursache:** `LiquidityPool.CreatedBarIndex` ist die Bar, die das Extrem *gebildet* hat. Session- und
-Referenz-Detektoren veröffentlichen den Pool aber erst beim Session-/Tages-/Wochenwechsel — auf M1
-rund 930 (Overnight) bis 1380 (Handelstag) Bars später. `PoolRegistry.RemoveStalePools` altert gegen
-`MaxPoolAgeBars` (500) und wirft den Pool deshalb in derselben Bar wieder weg, in der er entsteht.
+Zwei zurückgestellte Kleinbefunde aus dieser Prüfung (kein Merge-Hindernis, kein akuter
+Handlungsbedarf):
 
-**Warum kein Test das findet:** Alle 150 Testszenarien umfassen 11–20 Bars innerhalb einer Session.
-Der Defekt braucht mehrere hundert Bars Abstand.
-
-**Korrektur ist geschrieben** — Commit `52c6cd9` auf `wt/task-12`, 151 Tests grün, Build sauber.
-**Aber sie ist noch nicht geprüft und nicht gemerged.** Nächster Schritt ist genau das: Review des
-Bereichs `6274d41..52c6cd9`, dann mergen. Inhalt der Korrektur:
-
-- `LiquidityPool` bekommt zusätzlich `PublishedBarIndex`.
-- `PoolRegistry.Add` nimmt einen Bar-Index entgegen und setzt ihn; die drei Aufrufstellen im Engine
-  ziehen nach.
-- `RemoveStalePools` altert gegen `PublishedBarIndex` statt `CreatedBarIndex`.
-- `PoolStrengthCalculator` bleibt unverändert — für die *Stärke* ist „seit Entstehung" richtig.
-- Test ergänzen: ein Pool, dessen Entstehungs-Bar weiter zurückliegt als `MaxPoolAgeBars`, muss seine
-  Veröffentlichungs-Bar überleben.
+- Ein Testkommentar behauptet, ein dritter Test bestätige ebenfalls `Consumed`-Zustand — tut er
+  nicht, nur Doku-Ungenauigkeit.
+- Beim Merging zweier Pools wird `PublishedBarIndex` des überlebenden (älteren) Pools nicht
+  aufgefrischt. Unter den Standardeinstellungen unwahrscheinlich zu treffen, wird aber relevanter,
+  wenn `MaxPoolAgeBars` hochgesetzt wird.
 
 ### 2. Zweig- und Arbeitskopien-Zustand
 
-- Arbeitszweig: **`feature/stop-hunt-indicator`**, zuletzt `cc0b1bd`, **135 Tests grün**.
-- **`wt/task-12` ist NICHT gemerged.** Enthält zwei Commits: `6274d41` (Engine-Verdrahtung, bereits
-  geprüft und freigegeben) und `52c6cd9` (die Korrektur aus Punkt 1, **noch ungeprüft**), zusammen
-  151 Tests grün. Arbeitskopie: `../atas-sh-wt/task-12`.
-- Alle anderen `wt/*`-Zweige sind gemerged und können samt Arbeitskopien unter
-  `../atas-sh-wt/` entfernt werden (`git worktree remove`, dann `git branch -d`).
+- Arbeitszweig: **`feature/stop-hunt-indicator`**, **151 Tests grün**.
+- Alle `wt/*`-Zweige (task-4 bis task-13) sind jetzt gemerged und können samt Arbeitskopien unter
+  `../atas-sh-wt/` entfernt werden (`git worktree remove`, dann `git branch -d`) — noch nicht
+  aufgeräumt.
 
 ### 3. Nächster Schritt
 
-Aufgabe 12 abschließen (Punkt 1 verifizieren, mergen), dann Aufgabe 14 → 15 → 16 nach Plan.
+Aufgabe 14 (`OnCalculate`-Adapter) nach Plan angehen, danach 15 → 16.
 Die Aufgaben-Briefings liegen fertig unter `.superpowers/sdd/2026-08-01-stop-hunt-indicator/`.
 
 ### 4. Offene Punkte für die Abnahme (Aufgabe 16)
