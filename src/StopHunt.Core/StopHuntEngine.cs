@@ -79,6 +79,29 @@ public sealed class StopHuntEngine
         }
     }
 
+    /// <summary>
+    /// Which pools the still-forming bar is currently trading through. Pure: it changes
+    /// nothing, because ATAS calls into the indicator on every tick and the engine must
+    /// only ever consume a bar once it is closed.
+    ///
+    /// This is what makes the armed stage a real-time early warning rather than something
+    /// that appears a bar late.
+    /// </summary>
+    public IReadOnlyList<LiquidityPool> GetProvisionalArmed(Bar formingBar)
+    {
+        ArgumentNullException.ThrowIfNull(formingBar);
+
+        var minPenetration = _settings.TicksToPrice(_settings.MinPenetrationTicks);
+        var alreadyTracked = _tracker.ArmedSweeps.Select(a => a.Pool.Id).ToHashSet();
+
+        return _registry.ActivePools
+            .Where(pool => !alreadyTracked.Contains(pool.Id))
+            .Where(pool => pool.Side == PoolSide.BuySide
+                ? formingBar.High >= pool.Price + minPenetration
+                : formingBar.Low <= pool.Price - minPenetration)
+            .ToList();
+    }
+
     private void CollectPools(IReadOnlyList<Bar> bars, int barIndex, Bar bar)
     {
         // Swing pools are published retroactively, anchored SwingStrength bars back. That
