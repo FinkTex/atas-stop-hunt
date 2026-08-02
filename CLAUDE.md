@@ -56,9 +56,8 @@ Handlungsbedarf):
 ### 2. Zweig- und Arbeitskopien-Zustand
 
 - Arbeitszweig: **`feature/stop-hunt-indicator`**, **151 Tests grün**.
-- Alle `wt/*`-Zweige (task-4 bis task-13) sind jetzt gemerged und können samt Arbeitskopien unter
-  `../atas-sh-wt/` entfernt werden (`git worktree remove`, dann `git branch -d`) — noch nicht
-  aufgeräumt.
+- Alle `wt/*`-Arbeitszweige (task-4 bis task-13) sind gemerged, aufgeräumt und gelöscht. Nur noch
+  `feature/stop-hunt-indicator` und `master` existieren.
 
 ### 3. Nächster Schritt
 
