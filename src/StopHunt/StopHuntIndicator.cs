@@ -566,7 +566,7 @@ public class StopHuntIndicator : Indicator
             Rendering.PoolLineRenderer.Draw(context, scope, _engine.Pools, _settings, buySide, sellSide);
 
         Rendering.SweepRenderer.Draw(
-            context, scope, _engine.Events, _provisionalArmed, _settings, buySide, sellSide);
+            context, scope, _engine.Events, _provisionalArmed, _bars.Count - 1, _settings, buySide, sellSide);
     }
 
     private static System.Drawing.Color ToDrawingColor(System.Windows.Media.Color color)

@@ -22,6 +22,7 @@ internal static class SweepRenderer
         RenderScope scope,
         IReadOnlyList<SweepEvent> events,
         IReadOnlyList<LiquidityPool> provisionalArmed,
+        int formingBarIndex,
         StopHuntSettings settings,
         Color buySide,
         Color sellSide)
@@ -48,10 +49,13 @@ internal static class SweepRenderer
         if (!settings.ShowArmedMarkers)
             return;
 
+        if (!scope.IsVisible(formingBarIndex, formingBarIndex))
+            return;
+
         foreach (var pool in provisionalArmed)
         {
             var color = pool.Side == PoolSide.BuySide ? buySide : sellSide;
-            DrawArmedMarker(context, scope, pool, color);
+            DrawArmedMarker(context, scope, pool, formingBarIndex, color);
         }
     }
 
@@ -98,9 +102,13 @@ internal static class SweepRenderer
     /// <summary>Hollow and dimmed: this penetration has not returned yet and may turn out
     /// to be a genuine breakout, in which case the marker disappears again.</summary>
     private static void DrawArmedMarker(
-        RenderContext context, RenderScope scope, LiquidityPool pool, Color color)
+        RenderContext context, RenderScope scope, LiquidityPool pool, int formingBarIndex, Color color)
     {
-        var x = scope.ClampedX(scope.LastVisibleBar);
+        // No ClampedX here: the IsVisible check above already guarantees formingBarIndex
+        // is within [FirstVisibleBar, LastVisibleBar], and clamping an in-range bar would
+        // be a no-op anyway — clamping would only mislead a future reader into thinking
+        // this marker can be pinned to the edge, which it must never be (see Draw's guard).
+        var x = scope.XOfBar(formingBarIndex);
         var y = scope.YOfPrice(pool.Price);
 
         var pen = new RenderPen(RenderScope.WithAlpha(color, ArmedAlpha), 1);
