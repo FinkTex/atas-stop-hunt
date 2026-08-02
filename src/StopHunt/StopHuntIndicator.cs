@@ -19,6 +19,15 @@ public class StopHuntIndicator : Indicator
 {
     private readonly StopHuntSettings _settings = new();
 
+    private readonly List<Core.Bar> _bars = [];
+
+    private StopHuntEngine _engine = null!;
+    private int _processedUpTo = -1;
+
+    /// <summary>Pools the forming bar is trading through right now. Rebuilt every tick,
+    /// read by the renderer for the dimmed armed markers.</summary>
+    private IReadOnlyList<LiquidityPool> _provisionalArmed = [];
+
     public StopHuntIndicator() : base(true)
     {
         DenyToChangePanel = true;
@@ -457,8 +466,79 @@ public class StopHuntIndicator : Indicator
     [Display(Name = "Sell-Side Colour", GroupName = "Display", Order = 790)]
     public System.Windows.Media.Color SellSideColor { get; set; } = System.Windows.Media.Colors.DodgerBlue;
 
+    protected override void OnInitialize()
+    {
+        ResetState();
+    }
+
+    private void ResetState()
+    {
+        _settings.TickSize = InstrumentInfo?.TickSize ?? 0.25m;
+        _engine = new StopHuntEngine(_settings);
+        _bars.Clear();
+        _processedUpTo = -1;
+        _provisionalArmed = [];
+    }
+
     protected override void OnCalculate(int bar, decimal value)
     {
-        // Wired up in Task 14.
+        // Bar 0 arriving again means ATAS restarted the calculation (settings changed,
+        // history reloaded). Everything downstream must start from a clean slate.
+        if (bar == 0)
+            ResetState();
+
+        SyncBars(bar);
+
+        // Only closed bars are fed to the engine. ATAS re-invokes this for the forming
+        // bar on every tick, and consuming it repeatedly would double-count touches and
+        // re-fire events.
+        while (_processedUpTo < bar - 1)
+        {
+            _processedUpTo++;
+            _engine.ProcessBar(_bars, _processedUpTo);
+        }
+
+        _provisionalArmed = _engine.GetProvisionalArmed(_bars[bar]);
     }
+
+    /// <summary>Keeps the POCO bar list in step with the chart, refreshing the forming bar
+    /// in place as it develops.</summary>
+    private void SyncBars(int bar)
+    {
+        while (_bars.Count <= bar)
+            _bars.Add(ToBar(_bars.Count));
+
+        _bars[bar] = ToBar(bar);
+    }
+
+    /// <summary>The single point in the project where an ATAS type becomes a domain type.</summary>
+    private Core.Bar ToBar(int index)
+    {
+        var candle = GetCandle(index);
+
+        var levels = candle.GetAllPriceLevels()
+            .Select(level => new PriceLevel(level.Price, level.Bid, level.Ask))
+            .OrderBy(level => level.Price)
+            .ToList();
+
+        return new Core.Bar(
+            Index: index,
+            OpenTimeUtc: ToUtc(candle.Time),
+            CloseTimeUtc: ToUtc(candle.LastTime),
+            Open: candle.Open,
+            High: candle.High,
+            Low: candle.Low,
+            Close: candle.Close,
+            Volume: candle.Volume,
+            Levels: levels);
+    }
+
+    /// <summary>Session logic works in UTC and converts to exchange time itself, so
+    /// timestamps must arrive as genuine UTC rather than unlabelled local time.</summary>
+    private static DateTime ToUtc(DateTime value) => value.Kind switch
+    {
+        DateTimeKind.Utc => value,
+        DateTimeKind.Local => value.ToUniversalTime(),
+        _ => DateTime.SpecifyKind(value, DateTimeKind.Utc)
+    };
 }
