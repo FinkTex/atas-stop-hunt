@@ -4,3 +4,11 @@ obj/
 *.suo
 .vs/
 artifacts/
+
+# Local screenshots from live chart testing. These can show broker, account
+# balance or open positions, so they must never reach a public repository.
+# Screenshots land in the repo root by default, so the whole root is excluded;
+# images meant for publication belong under docs/ instead.
+/*.png
+/*.jpg
+/*.jpeg
